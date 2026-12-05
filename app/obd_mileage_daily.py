@@ -16,6 +16,7 @@ from app.jt808_alarm_sync import _vehicle_by_terminal
 from app.jt808_vehicle import _terminal_variants
 from app.models import Driver, ObdMileageDaily, OrgCompany, Vehicle, VehicleDevice
 from app.timeutil import china_now_naive
+from app.vehicle_active import business_row_visible_clause, disabled_vehicle_status_clause
 
 logger = logging.getLogger(__name__)
 
@@ -887,6 +888,7 @@ async def _resolve_scope_vehicles(
         .outerjoin(VehicleDevice, VehicleDevice.vehicle_id == Vehicle.id)
         .outerjoin(OrgCompany, OrgCompany.id == Vehicle.company_id)
         .outerjoin(Driver, Driver.id == Vehicle.driver_id)
+        .where(~disabled_vehicle_status_clause())
     )
     if driver_names:
         stmt = stmt.where(or_(Vehicle.driver_name.in_(driver_names), Driver.name.in_(driver_names)))
@@ -1326,6 +1328,7 @@ async def query_obd_mileage_daily(
     stmt = select(ObdMileageDaily).where(
         ObdMileageDaily.day >= start_day,
         ObdMileageDaily.day <= end_day,
+        business_row_visible_clause(ObdMileageDaily.vehicle_id, ObdMileageDaily.plate_no),
     )
     identity = []
     plate_clause = _plate_match_clause(ObdMileageDaily.plate_no, scope_plates or (plates or []))
@@ -1367,27 +1370,33 @@ def _summarize_vehicle(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for plate, days in by_plate.items():
         days.sort(key=lambda x: str(x.get("day") or ""))
-        first, last = days[0], days[-1]
+        # 月报/汇总的最小口径是日里程相加。不能沿用末日那一行的 drive_km，
+        # 否则查询区间最后一天没车或只跑了一小段时，月表总里程会远小于日报合计。
+        real = [d for d in days if not d.get("gap")]
+        bound = real or days
+        start_row = next((d for d in bound if d.get("startMileage") is not None), bound[0])
+        end_row = next((d for d in reversed(bound) if d.get("endMileage") is not None), bound[-1])
         mileage = round(sum(float(d.get("mileage") or 0) for d in days), 2)
         out.append(
             {
-                **last,
+                **end_row,
                 "vehicle": plate,
                 "carno": plate,
                 "mileage": mileage,
                 "driveMileage": mileage,
                 "monthMileage": mileage,
+                "drive_km": mileage,
                 "workDays": sum(1 for d in days if float(d.get("mileage") or 0) > 0.05),
                 "monthOnlineDays": sum(1 for d in days if not d.get("gap")),
                 "ccts": sum(1 for d in days if not d.get("gap")),
-                "startAt": first.get("startAt"),
-                "endAt": last.get("endAt"),
-                "startMileage": first.get("startMileage"),
-                "endMileage": last.get("endMileage"),
-                "startAddress": first.get("startAddress"),
-                "endAddress": last.get("endAddress"),
-                "startLocation": first.get("startLocation"),
-                "endLocation": last.get("endLocation"),
+                "startAt": start_row.get("startAt"),
+                "endAt": end_row.get("endAt"),
+                "startMileage": start_row.get("startMileage"),
+                "endMileage": end_row.get("endMileage"),
+                "startAddress": start_row.get("startAddress"),
+                "endAddress": end_row.get("endAddress"),
+                "startLocation": start_row.get("startLocation"),
+                "endLocation": end_row.get("endLocation"),
                 "_fromObd": True,
                 "_from1302": True,
             }

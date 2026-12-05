@@ -1,14 +1,16 @@
 """OBD 日油耗报表 API（读 obd_fuel_daily；必要时从 obd_energy_snapshot 回填）。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
+from app.vehicle_alloc_scope import parse_user_id_header, resolve_allowed_plate_nos
 from app.db_upsert import insert_ignore_stmt
 from app.jt808_obd_fuel_sync import notify_obd_fuel_daily_by_keys
 from app.models import ObdEnergySnapshot, ObdFuelDaily
+from app.vehicle_active import business_row_visible_clause
 from app.timeutil import china_now_naive
 
 router = APIRouter(prefix="/api/obd-fuel", tags=["obd-fuel"])
@@ -153,6 +155,7 @@ async def list_obd_fuel_daily(
     device_nos: str | None = Query(None, description="设备号，逗号分隔"),
     backfill: bool = Query(True, description="是否从 obd_energy_snapshot 补缺失行"),
     db: AsyncSession = Depends(get_db),
+    x_user_id: str | None = Header(None, alias="X-User-Id"),
 ):
     start = _norm_day(stime)
     end = _norm_day(etime)
@@ -167,11 +170,18 @@ async def list_obd_fuel_daily(
         except Exception:  # noqa: BLE001
             pass
 
+    allowed = await resolve_allowed_plate_nos(db, parse_user_id_header(x_user_id))
     plate_list = _split_csv(plates)
     device_list = _split_csv(device_nos)
+    if allowed is not None:
+        plate_list = [plate for plate in plate_list if plate in allowed] if plate_list else sorted(allowed)
+        device_list = []
+        if not plate_list:
+            return {"ok": True, "items": [], "total": 0}
     conds = [
         ObdFuelDaily.day >= start,
         ObdFuelDaily.day <= end,
+        business_row_visible_clause(ObdFuelDaily.vehicle_id, ObdFuelDaily.plate_no),
     ]
     if plate_list or device_list:
         parts = []

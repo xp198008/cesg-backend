@@ -5,7 +5,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, Header
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.run_mode import filter_hidden_permission_nodes, is_acceptance_mode
 
 router = APIRouter(prefix="/api/permission-menu", tags=["permission-menu"])
 
@@ -42,5 +46,11 @@ def _mark_forced_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 @router.get("/tree")
-async def permission_menu_tree():
-    return {"ok": True, "tree": _mark_forced_nodes(_read_tree())}
+async def permission_menu_tree(
+    db: AsyncSession = Depends(get_db),
+    x_user_id: str | None = Header(None, alias="X-User-Id"),
+):
+    tree = _mark_forced_nodes(_read_tree())
+    if await is_acceptance_mode(db, x_user_id=x_user_id):
+        tree = filter_hidden_permission_nodes(tree)
+    return {"ok": True, "tree": tree}

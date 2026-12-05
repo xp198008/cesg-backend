@@ -8,6 +8,7 @@ from sqlalchemy import and_, not_, or_
 
 from app.alarm_type_gate import build_disabled_alarm_type_exclusion_clause
 from app.models import VehicleViolation
+from app.vehicle_active import business_row_visible_clause
 
 # 与 obd_speed_monitor.SOURCE_OBD_SPEED 一致：无图片/视频也可展示
 OBD_SPEED_SOURCE = "obd_speed"
@@ -23,6 +24,15 @@ _UNKNOWN_VIOLATION_TYPE_MARKERS = (
 def is_tamper_alarm_name(name: Any) -> bool:
     """防拆报警来自终端 IO，没有主动安全取证，不要求图片/视频。"""
     return "防拆" in str(name or "")
+
+
+def is_camera_obstruction_alarm_name(name: Any) -> bool:
+    """遮挡摄像头：画面被挡，AI 认不出，留给人工处理。"""
+    return "遮挡摄像头" in str(name or "")
+
+
+def camera_obstruction_type_clause():
+    return VehicleViolation.violation_type_name.like("%遮挡摄像头%")
 
 
 def is_unknown_violation_type_name(name: Any) -> bool:
@@ -112,6 +122,7 @@ def violation_ready_for_human_clause():
         VehicleViolation.violation_type_name.like("%防拆%"),
         VehicleViolation.violation_type_name.like("%禁入报警%"),
         VehicleViolation.violation_type_name.like("%禁出报警%"),
+        camera_obstruction_type_clause(),
     )
 
 
@@ -208,6 +219,7 @@ def violation_list_visibility(disabled_alarm_type_names: list[str] | None = None
     - 不展示 JT808 同步且未关联 CESG 车辆的记录
     - 不展示未知类型；停用类型历史记录软隐藏
     - 除 OBD 超速、人工录入、防拆报警外，无图片/视频证据的记录不展示
+    - OBD 超速第一张图车速尚未核验完的记录不展示
     """
     return and_(
         violation_type_is_known_clause(),
@@ -216,5 +228,17 @@ def violation_list_visibility(disabled_alarm_type_names: list[str] | None = None
             VehicleViolation.vehicle_id.isnot(None),
         ),
         violation_has_media_evidence_clause(),
+        _not_pending_photo_speed_gate(),
         build_disabled_alarm_type_exclusion_clause(disabled_alarm_type_names),
+        business_row_visible_clause(VehicleViolation.vehicle_id, VehicleViolation.plate_no),
+    )
+
+
+def _not_pending_photo_speed_gate():
+    """OBD 超速等第一张图的车速核验完再展示，核验中先不进列表和统计。"""
+    return or_(
+        VehicleViolation.raw_preview.is_(None),
+        VehicleViolation.raw_preview == "",
+        ~VehicleViolation.raw_preview.like('%"photo_speed_gate": "pending"%'),
+        ~VehicleViolation.raw_preview.like('%"photo_speed_gate": "await_road"%'),
     )

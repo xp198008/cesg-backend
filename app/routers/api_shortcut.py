@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 from app.database import get_db
 from app.dashboard_stats import build_home_stats
 from app.models import SysRole, SysUser, SysUserShortcut
+from app.run_mode import HIDDEN_PERMISSION_IDS, is_acceptance_mode
 
 router = APIRouter(prefix="/api/shortcut", tags=["shortcut"])
 
@@ -21,7 +22,6 @@ router = APIRouter(prefix="/api/shortcut", tags=["shortcut"])
 # 42/421-424：设备报修已从主菜单下线
 # 414：违章申诉页已下线；433：报障终审已并入审核 432
 # 109/112：故障类型、违章类型维护已从基础数据侧栏下线
-# 801：车辆风险画像已从安全管理侧栏/角色树/快捷桌面下线
 _DEPRECATED_PERMISSION_IDS = frozenset(
     {
         "7",
@@ -39,7 +39,6 @@ _DEPRECATED_PERMISSION_IDS = frozenset(
         "433",
         "109",
         "112",
-        "801",
     }
 )
 
@@ -110,6 +109,10 @@ _SHORTCUT_META: dict[str, dict[str, str]] = {
     "85": {"url": "/main/safety/ticket-processing", "icon": "./images/svg/icon-anquan.svg"},
     "86": {"url": "/main/safety/ticket-archive", "icon": "./images/svg/icon-anquan.svg"},
     "89": {"url": "/main/safety/key-alarm-process", "icon": "./images/svg/icon-anquan.svg"},
+    "80": {"url": "/main/safety/risk/company", "icon": "./images/svg/icon-anquan.svg"},
+    "801": {"url": "/main/safety/risk/vehicle", "icon": "./images/svg/icon-anquan.svg"},
+    "802": {"url": "/main/safety/risk/company", "icon": "./images/svg/icon-anquan.svg"},
+    "803": {"url": "/main/safety/risk/driver", "icon": "./images/svg/icon-anquan.svg"},
     "9": {"url": "/main/system", "icon": "./images/svg/icon-xitong.svg"},
     "91": {"url": "/main/system", "icon": "./images/svg/icon-xitong.svg"},
     "92": {"url": "/main/system", "icon": "./images/svg/icon-xitong.svg"},
@@ -201,8 +204,13 @@ def _all_shortcut_entries() -> dict[str, dict[str, Any]]:
     return out
 
 
-def _allowed_shortcut_entries(user: SysUser) -> dict[str, dict[str, Any]]:
+def _allowed_shortcut_entries(
+    user: SysUser,
+    hide_ids: frozenset[str] | None = None,
+) -> dict[str, dict[str, Any]]:
     entries = _all_shortcut_entries()
+    if hide_ids:
+        entries = {pid: item for pid, item in entries.items() if pid not in hide_ids}
     allowed_ids = _role_permission_ids(user.role, user.username)
     if allowed_ids is None:
         return entries
@@ -270,7 +278,13 @@ async def shortcut_home_stats(
 async def shortcut_permission_tree(user_id: int = Query(..., ge=1), db: AsyncSession = Depends(get_db)):
     user = await _load_user(db, user_id)
     await _purge_deprecated_shortcuts(db, user_id)
+    hide_ids = HIDDEN_PERMISSION_IDS if await is_acceptance_mode(db, user=user) else frozenset()
     allowed_ids = _role_permission_ids(user.role, user.username)
+    if hide_ids:
+        if allowed_ids is None:
+            allowed_ids = set(_all_shortcut_entries()) - hide_ids
+        else:
+            allowed_ids = {pid for pid in allowed_ids if pid not in hide_ids}
     checked_ids = await _selected_ids(db, user_id)
     return {"ok": True, "tree": _filter_tree(_read_tree(), allowed_ids, checked_ids)}
 
@@ -351,7 +365,8 @@ async def _migrate_realtime_shortcuts(
 async def shortcut_list(user_id: int = Query(..., ge=1), db: AsyncSession = Depends(get_db)):
     user = await _load_user(db, user_id)
     await _purge_deprecated_shortcuts(db, user_id)
-    allowed = _allowed_shortcut_entries(user)
+    hide_ids = HIDDEN_PERMISSION_IDS if await is_acceptance_mode(db, user=user) else None
+    allowed = _allowed_shortcut_entries(user, hide_ids)
     rows = (
         await db.execute(
             select(SysUserShortcut)
@@ -398,7 +413,10 @@ async def shortcut_list(user_id: int = Query(..., ge=1), db: AsyncSession = Depe
 @router.post("/save")
 async def shortcut_save(payload: ShortcutSavePayload, db: AsyncSession = Depends(get_db)):
     user = await _load_user(db, payload.user_id)
-    allowed = _allowed_shortcut_entries(user)
+    hide_ids = HIDDEN_PERMISSION_IDS if await is_acceptance_mode(db, user=user) else frozenset()
+    allowed = _allowed_shortcut_entries(user, hide_ids or None)
+    all_entries = _all_shortcut_entries()
+    existing = await _selected_ids(db, payload.user_id)
     legacy_board_ids = {"11", "12", "15"}
     selected: list[str] = []
     seen: set[str] = set()
@@ -416,6 +434,11 @@ async def shortcut_save(payload: ShortcutSavePayload, db: AsyncSession = Depends
             continue
         seen.add(pid)
         selected.append(pid)
+    for pid in hide_ids:
+        if pid in existing and pid not in seen and pid in all_entries:
+            seen.add(pid)
+            selected.append(pid)
+            allowed[pid] = all_entries[pid]
     await db.execute(delete(SysUserShortcut).where(SysUserShortcut.user_id == payload.user_id))
     for idx, pid in enumerate(selected):
         item = allowed[pid]

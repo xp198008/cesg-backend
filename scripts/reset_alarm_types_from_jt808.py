@@ -38,7 +38,7 @@ async def main() -> None:
                     type_name=name,
                     alarm_level={"高": "高级", "中": "中级", "低": "低级"}[safety_level_for_alarm_type(name)],
                     safety_level=safety_level_for_alarm_type(name),
-                    min_interval_minutes=15,
+                    min_interval_minutes=30,
                     status="启用",
                     data_source="jt808",
                 )

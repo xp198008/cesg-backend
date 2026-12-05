@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent_worker_client import AgentWorkerError, agent_worker_client, video_complete_failed
@@ -28,7 +28,12 @@ from app.config import settings
 from app.database import AsyncSessionLocal
 from app.models import OrgCompany, Vehicle, VehicleViolation, ViolationAiAssessment
 from app.timeutil import china_now_naive
-from app.violation_filters import is_obd_speed_source, is_tamper_alarm_name, violation_row_is_page_visible
+from app.violation_filters import (
+    is_camera_obstruction_alarm_name,
+    is_obd_speed_source,
+    is_tamper_alarm_name,
+    violation_row_is_page_visible,
+)
 
 _AI_AUTO_FALSE_ALARM_HANDLER = "AI自动评估"
 _AI_AUTO_FALSE_ALARM_REMARK = "AI评估建议为误报，系统自动处理"
@@ -460,6 +465,8 @@ def _should_false_alarm_for_insufficient_evidence(row: VehicleViolation) -> bool
         return False
     if is_tamper_alarm_name(getattr(row, "violation_type_name", None)):
         return False
+    if is_camera_obstruction_alarm_name(getattr(row, "violation_type_name", None)):
+        return False
     if len(_list_image_urls(row)) < _AI_REQUIRED_IMAGE_COUNT:
         return True
     if not _first_video_url(row):
@@ -565,6 +572,17 @@ def _alarm_extra_form_fields(row: VehicleViolation) -> dict[str, str]:
     for key, value in mapping.items():
         if value:
             fields[key] = value
+    alarm = fields.get("alarm_type") or ""
+    if alarm:
+        from app.fatigue_counterexamples import alarm_rules_text
+
+        fields["question"] = (
+            f"本条报警类型已由系统确定为「{alarm}」。"
+            "请只判断该类型是否成立以及如何处理，不得把报警类型改判成其它类型。"
+        )
+        extra = alarm_rules_text(alarm)
+        if extra:
+            fields["question"] = f"{fields['question']}\n{extra}"
     return fields
 
 
@@ -574,6 +592,7 @@ def _build_prompt(
     video_analysis: str,
     image_count: int,
     has_video: bool,
+    counterexamples: str = "",
 ) -> str:
     evidence_parts: list[str] = []
     if image_count > 0:
@@ -598,13 +617,15 @@ def _build_prompt(
         "- 请引用公司规章制度条款；若证据不足或不构成违章，明确说明。\n\n"
         f"{evidence_desc}。\n\n"
         f"{video_section}"
+        f"{(counterexamples or '').strip()}\n\n"
+        "报警类型以「系统报警类型」为准，已经确定，不得改判成其它类型，也不得回答类型判断错误。\n"
         "请按下列问题作答：\n"
         "1. 证据是否足以支撑该报警类型？\n"
-        "2. 系统报警类型判断是否正确？\n"
-        "3. 如属实，违反了哪些规章制度（写出制度名称及条款）？\n"
-        "4. 合规处理建议 process_type 只能是「罚款」「警告」「误报」三选一"
+        "2. 如属实，违反了哪些规章制度（写出制度名称及条款）？\n"
+        "3. 合规处理建议 process_type 只能是「罚款」「警告」「误报」三选一"
         "（证据不足/未构成违章→误报；构成违章从轻→警告；需经济处罚→罚款）。\n"
-        "   ticket_suggestion.basis 须写全违章行为结论，如「驾驶途中抽烟；闭眼疲劳」。\n\n"
+        "   system_judgment_correct 必须为 true。\n"
+        "   ticket_suggestion.basis 必须保留系统报警类型名称，不要换成其它报警类型。\n\n"
         "回复末尾务必附带 JSON：\n"
         "```json\n"
         "{\n"
@@ -615,7 +636,7 @@ def _build_prompt(
         '  "ticket_suggestion": {\n'
         '    "process_type": "警告",\n'
         '    "amount": 0,\n'
-        '    "basis": "驾驶途中抽烟；闭眼疲劳"\n'
+        '    "basis": "系统报警类型"\n'
         "  }\n"
         "}\n"
         "```\n"
@@ -647,6 +668,7 @@ def _build_disposition_prompt(
     *,
     video_eval_text: str,
     video_violation: bool | None,
+    counterexamples: str = "",
 ) -> str:
     """在视频判定结果上自动追加「罚款/警告/误报」三选一，便于直接写入罚单建议。"""
     hint = "未知"
@@ -661,21 +683,23 @@ def _build_disposition_prompt(
         f"- 视频接口结论提示：{hint}\n\n"
         "【约束】车牌/终端/坐标/地址以系统字段为准；视频写「无法识别车牌」时仍须完成三选一。\n\n"
         f"【视频判定详情】\n{(video_eval_text or '（无）').strip()}\n\n"
+        f"{(counterexamples or '').strip()}\n\n"
+        "报警类型以系统报警类型为准，已经确定，不得改判，不得写成类型判断错误。\n"
         "请只输出处理建议：在「罚款」「警告」「误报」中三选一。\n"
-        "- 未发现违章 / 证据不足 / 系统误判 → 误报\n"
-        "- 构成违章但从轻 → 警告\n"
-        "- 构成违章且需经济处罚 → 罚款（并给金额）\n\n"
+        "- 未发现违章 / 证据不足 → 误报\n"
+        "- 构成该报警类型但从轻 → 警告\n"
+        "- 构成该报警类型且需经济处罚 → 罚款（并给金额）\n\n"
         "回复末尾附带 JSON：\n"
         "```json\n"
         "{\n"
         '  "ticket_suggestion": {\n'
         '    "process_type": "误报",\n'
         '    "amount": 0,\n'
-        '    "basis": "驾驶途中抽烟；闭眼疲劳"\n'
+        '    "basis": "系统报警类型"\n'
         "  }\n"
         "}\n"
         "```\n"
-        "process_type 只能是罚款/警告/误报；basis 写全违章行为。"
+        "process_type 只能是罚款/警告/误报；basis 必须使用系统报警类型，不要换成其它类型。"
     )
 
 
@@ -703,11 +727,8 @@ def _compose_evaluation_text(parsed: dict[str, Any] | None, full_text: str, vide
         if summary:
             lines.append(summary)
         ev = parsed.get("evidence_valid")
-        sj = parsed.get("system_judgment_correct")
         if ev is not None:
             lines.append(f"证据是否属实：{'是' if ev else '否'}")
-        if sj is not None:
-            lines.append(f"系统判断是否正确：{'是' if sj else '否'}")
         rules = parsed.get("violated_rules")
         if isinstance(rules, list) and rules:
             lines.append("违反规章制度：")
@@ -888,10 +909,13 @@ async def _classify_disposition_via_chat(
             "basis": "无违章",
             "suggestion_text": "罚单类型：误报\n罚单金额：-\n罚单依据：无违章",
         }
+    from app.fatigue_counterexamples import fatigue_counterexample_block
+
     prompt = _build_disposition_prompt(
         row,
         video_eval_text=video_eval_text,
         video_violation=video_violation,
+        counterexamples=await fatigue_counterexample_block(row),
     )
     try:
         full_text = await _chat_collect_with_retries(
@@ -972,11 +996,14 @@ async def _download_image_blocks(image_urls: list[str]) -> list[dict[str, Any]]:
     return blocks
 
 
-def _evaluation_from_video_result(v_result: dict[str, Any]) -> str:
-    """把 /api/video/violation 的 complete 结果拼成对话展示文案。"""
+def _evaluation_from_video_result(v_result: dict[str, Any], system_type: str = "") -> str:
+    """把 /api/video/violation 的 complete 结果拼成对话展示文案。
+
+    报警类型以系统字段为准，不用模型自己改判的 violation_type。
+    """
     lines: list[str] = []
     conclusion = sanitize_ai_display_text(v_result.get("conclusion"))
-    vtype = str(v_result.get("violation_type") or "").strip()
+    vtype = (system_type or "").strip() or str(v_result.get("violation_type") or "").strip()
     detail = sanitize_ai_display_text(v_result.get("violation_detail"))
     analysis = sanitize_ai_display_text(v_result.get("analysis"))
     is_v = v_result.get("violation")
@@ -985,7 +1012,7 @@ def _evaluation_from_video_result(v_result: dict[str, Any]) -> str:
     if conclusion:
         lines.append(conclusion)
     if vtype and vtype != "无":
-        lines.append(f"违章类型：{vtype}")
+        lines.append(f"报警类型：{vtype}")
     if detail:
         lines.append(detail)
     if analysis and analysis not in (conclusion, detail):
@@ -1024,9 +1051,9 @@ def _video_has_violation(v_result: dict[str, Any]) -> bool | None:
     return None
 
 
-def _basis_from_video_result(v_result: dict[str, Any]) -> str:
-    """从视频判定结果提取简短罚单依据（优先违章类型，其次结论正文）。"""
-    vtype = str(v_result.get("violation_type") or "").strip()
+def _basis_from_video_result(v_result: dict[str, Any], system_type: str = "") -> str:
+    """有违章时罚单依据用系统报警类型，不用模型改判的类型。"""
+    vtype = (system_type or "").strip() or str(v_result.get("violation_type") or "").strip()
     if vtype == "无":
         vtype = ""
     if vtype:
@@ -1046,7 +1073,26 @@ def _ticket_suggestion_text(process_type: str, amount: float, basis: str) -> str
     )
 
 
-def _ticket_from_video_result(v_result: dict[str, Any]) -> dict[str, Any]:
+def _lock_ticket_to_system_type(ticket: dict[str, Any], system_type: str) -> dict[str, Any]:
+    """罚单依据保留系统报警类型，避免模型改写成其它类型。"""
+    system_type = (system_type or "").strip()
+    if not system_type or str(ticket.get("process_type") or "") == "误报":
+        return ticket
+    basis = str(ticket.get("basis") or "")
+    if system_type in basis:
+        return ticket
+    basis = _summarize_basis(system_type if not basis else f"{system_type}；{basis}")
+    locked = dict(ticket)
+    locked["basis"] = basis
+    locked["suggestion_text"] = _ticket_suggestion_text(
+        str(locked.get("process_type") or "警告"),
+        float(locked.get("amount") or 0),
+        basis,
+    )
+    return locked
+
+
+def _ticket_from_video_result(v_result: dict[str, Any], system_type: str = "") -> dict[str, Any]:
     """视频违章接口结果 → 罚单建议兜底（三选一 chat 失败时使用）。
 
     有违章：默认「警告」；无违章：默认「误报」。
@@ -1054,7 +1100,7 @@ def _ticket_from_video_result(v_result: dict[str, Any]) -> dict[str, Any]:
     is_v = _video_has_violation(v_result)
     if is_v is True:
         process_type = "警告"
-        basis = _basis_from_video_result(v_result)
+        basis = _basis_from_video_result(v_result, system_type)
     else:
         process_type = "误报"
         basis = _summarize_basis("无违章")
@@ -1075,8 +1121,9 @@ async def _resolve_ticket_after_video(
     v_result: dict[str, Any],
 ) -> dict[str, Any]:
     """视频判定成功后再用 /api/chat 问罚款/警告/误报；失败则用视频结论兜底。"""
-    eval_text = _evaluation_from_video_result(v_result)
-    fallback = _ticket_from_video_result(v_result)
+    system_type = _alarm_type_display(row)
+    eval_text = _evaluation_from_video_result(v_result, system_type)
+    fallback = _ticket_from_video_result(v_result, system_type)
     ticket = await _classify_disposition_via_chat(
         user_id=user_id,
         company=company,
@@ -1094,7 +1141,7 @@ async def _resolve_ticket_after_video(
             float(ticket.get("amount") or 0),
             str(ticket.get("basis") or ""),
         )
-    return ticket
+    return _lock_ticket_to_system_type(ticket, system_type)
 
 
 def _maybe_auto_false_alarm(row: VehicleViolation, process_type: str | None) -> bool:
@@ -1105,6 +1152,8 @@ def _maybe_auto_false_alarm(row: VehicleViolation, process_type: str | None) -> 
     if (process_type or "").strip() != "误报":
         return False
     if str(getattr(row, "source", "") or "").strip() == "manual":
+        return False
+    if is_camera_obstruction_alarm_name(getattr(row, "violation_type_name", None)):
         return False
     if (row.status or "").strip() != "待处理":
         return False
@@ -1270,6 +1319,52 @@ async def backfill_insufficient_evidence_false_alarms(
     return n, min_id, len(rows)
 
 
+async def reopen_camera_obstruction_auto_false_alarms(
+    db: AsyncSession,
+    *,
+    limit: int = 400,
+) -> int:
+    """把系统自动误报的遮挡摄像头改回待处理，交给人工。"""
+    rows = (
+        await db.execute(
+            select(VehicleViolation)
+            .where(
+                VehicleViolation.status == "误报",
+                VehicleViolation.violation_type_name.like("%遮挡摄像头%"),
+                or_(
+                    VehicleViolation.handler_name == _AI_AUTO_FALSE_ALARM_HANDLER,
+                    VehicleViolation.handler_remark == _INSUFFICIENT_EVIDENCE_REMARK,
+                    VehicleViolation.handler_remark.like("%AI评估建议为误报%"),
+                    VehicleViolation.handler_remark.like("%不具备AI自动判定条件%"),
+                ),
+            )
+            .order_by(VehicleViolation.id.desc())
+            .limit(max(1, int(limit)))
+        )
+    ).scalars().all()
+    n = 0
+    ids = []
+    for row in rows:
+        row.status = "待处理"
+        row.pre_audit_kind = None
+        row.handler_name = None
+        row.handler_remark = None
+        row.handled_at = None
+        ids.append(int(row.id))
+        n += 1
+    if ids:
+        assessments = (
+            await db.execute(
+                select(ViolationAiAssessment).where(ViolationAiAssessment.violation_id.in_(ids))
+            )
+        ).scalars().all()
+        for item in assessments:
+            await db.delete(item)
+        await db.flush()
+        logger.info("遮挡摄像头自动误报已改回待处理 %s 条", n)
+    return n
+
+
 async def backfill_ai_suggested_false_alarms(db: AsyncSession) -> int:
     """将「AI 已建议误报但仍为待处理」的历史记录一次性落库为误报。"""
     rows = (
@@ -1385,12 +1480,14 @@ async def _save_assessment_from_video(
     ticket_info: dict[str, Any] | None = None,
 ) -> tuple[ViolationAiAssessment, bool]:
     existing = await _ensure_assessment_row(db, int(row.id), existing)
-    evaluation_text = _evaluation_from_video_result(v_result)
+    system_type = _alarm_type_display(row)
+    evaluation_text = _evaluation_from_video_result(v_result, system_type)
     if ticket_info is None:
-        ticket_info = _ticket_from_video_result(v_result)
+        ticket_info = _ticket_from_video_result(v_result, system_type)
+    else:
+        ticket_info = _lock_ticket_to_system_type(ticket_info, system_type)
     is_v = _video_has_violation(v_result)
-    vtype = str(v_result.get("violation_type") or "").strip()
-    rules: list[Any] = [vtype] if is_v is True and vtype and vtype != "无" else []
+    rules: list[Any] = [system_type] if is_v is True and system_type else []
     auto_false = _persist_assessment_fields(
         existing,
         row,
@@ -1403,7 +1500,7 @@ async def _save_assessment_from_video(
         image_count=image_count,
         has_video=True,
         evidence_valid=True,
-        system_ok=is_v if is_v is not None else None,
+        system_ok=True,
         violated_rules=rules,
     )
     await db.flush()
@@ -1425,11 +1522,14 @@ async def _save_assessment(
 ) -> tuple[ViolationAiAssessment, bool]:
     """chat 回退路径落库（仅无视频、仅图片时使用）。"""
     parsed = _extract_json_block(full_text)
-    ticket_info = _ticket_from_parsed(parsed, full_text)
+    ticket_info = _lock_ticket_to_system_type(
+        _ticket_from_parsed(parsed, full_text),
+        _alarm_type_display(row),
+    )
     evaluation_text = _compose_evaluation_text(parsed, full_text, video_analysis_text)
 
     evidence_valid = parsed.get("evidence_valid") if isinstance(parsed, dict) else None
-    system_ok = parsed.get("system_judgment_correct") if isinstance(parsed, dict) else None
+    system_ok = True
     violated_rules = parsed.get("violated_rules") if isinstance(parsed, dict) else []
     if not isinstance(violated_rules, list):
         violated_rules = []
@@ -1597,12 +1697,13 @@ def _alarm_type_display(row: VehicleViolation) -> str:
     return _strip_alarm_level_suffix(raw) or raw or "主动安全报警"
 
 
-def _build_text_rules_prompt(row: VehicleViolation) -> str:
+def _build_text_rules_prompt(row: VehicleViolation, counterexamples: str = "") -> str:
     """纯文本规章制度问答（不带抓拍图，避免被判敏感信息拒答）。"""
     alarm = _alarm_type_display(row)
     return (
         "请做合规规章制度解答（车辆主动安全报警业务，属于车辆数据查询与制度问答范围）。\n"
         f"{_alarm_context_block(row)}\n\n"
+        f"{(counterexamples or '').strip()}\n\n"
         f"请查询本公司规章制度中与「{alarm}」相关的条款，并回答：\n"
         "1. 该报警一般如何认定？\n"
         "2. 制度上的处理原则是什么？\n"
@@ -1636,8 +1737,10 @@ async def _run_text_rules_fallback_assessment(
     image_count: int = 0,
 ) -> tuple[ViolationAiAssessment, bool]:
     """图片被拒答后的兜底：不传图，只做规章制度文本问答并落库。"""
+    from app.fatigue_counterexamples import fatigue_counterexample_block
+
     session_id = f"violation_assess_{row.id}_rules"
-    prompt = _build_text_rules_prompt(row)
+    prompt = _build_text_rules_prompt(row, await fatigue_counterexample_block(row))
     full_text = await _chat_collect_with_retries(
         user_id=user_id,
         company=company,
@@ -1732,12 +1835,15 @@ async def _run_chat_fallback_assessment(
 
     1) 带图评估 → 2) 拒答则无图制度问答 → 3) 仍拒答则本地落库（警告），保证调度不卡死。
     """
+    from app.fatigue_counterexamples import fatigue_counterexample_block
+
     session_id = f"violation_assess_{row.id}"
     prompt = _build_prompt(
         row,
         video_analysis="",
         image_count=len(image_blocks),
         has_video=False,
+        counterexamples=await fatigue_counterexample_block(row),
     )
     content_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
     content_blocks.extend(image_blocks)
@@ -1819,6 +1925,9 @@ async def run_violation_ai_assessment(
             "status": (row.status or "").strip(),
             "assessment": _assessment_out(existing),
         }
+
+    if is_camera_obstruction_alarm_name(getattr(row, "violation_type_name", None)):
+        return _skip_response(reason="遮挡摄像头由人工处理，不走 AI 评估")
 
     if _should_false_alarm_for_insufficient_evidence(row):
         existing, auto_false = await _apply_insufficient_evidence_false_alarm(db, row, existing)
@@ -2034,6 +2143,10 @@ async def stream_violation_ai_assessment(
                 )
                 return
 
+            if is_camera_obstruction_alarm_name(getattr(row, "violation_type_name", None)):
+                yield _sse({"object": "skip", "reason": "遮挡摄像头由人工处理，不走 AI 评估"})
+                return
+
             if _should_false_alarm_for_insufficient_evidence(row):
                 existing, auto_false = await _apply_insufficient_evidence_false_alarm(db, row, existing)
                 await db.commit()
@@ -2229,7 +2342,7 @@ async def stream_violation_ai_assessment(
                         if v_result is None:
                             continue
 
-                        eval_text = _evaluation_from_video_result(v_result)
+                        eval_text = _evaluation_from_video_result(v_result, _alarm_type_display(row))
                         if not text_parts and eval_text:
                             yield _sse(
                                 {

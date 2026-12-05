@@ -15,7 +15,11 @@ from sqlalchemy.orm import selectinload
 
 from fastapi import HTTPException
 
-from app.alarm_type_gate import load_disabled_alarm_type_names
+from app.alarm_type_gate import (
+    aggregate_alarm_type_display_name,
+    expand_violation_type_query_names,
+    load_disabled_alarm_type_names,
+)
 from app.config import settings
 from app.models import Driver, OrgCompany, Vehicle, VehicleViolation
 from app.org_scope import collect_org_company_subtree_ids, require_user_company_subtree_ids
@@ -1430,6 +1434,199 @@ def build_profile_payload(
     }
 
 
+def _risk_indicator_label(level: str | None) -> str:
+    """报警记录 risk_level（high/mid/low）→ 相关指标：高 / 中 / 低。"""
+    text = str(level or "").strip()
+    low = text.lower()
+    if not text or text == "—":
+        return "—"
+    if low in {"high", "h"} or text.startswith("高"):
+        return "高"
+    if low in {"mid", "medium", "middle", "m"} or text.startswith("中"):
+        return "中"
+    if low in {"low", "l"} or text.startswith("低"):
+        return "低"
+    return "—"
+
+
+def _event_advice(type_name: str) -> str:
+    field = classify_local_alarm_field(type_name)
+    return {
+        "mental_alarm_count": "复核疲劳或分神证据，必要时安排休息",
+        "route_alarm_count": "核对路线与围栏，确认是否偏离作业",
+        "weather_alarm_count": "结合天气预警调整作业安排",
+        "over_6h_count": "核实时长并安排换班",
+        "over_4h_count": "核实时长并安排休息",
+        "over_3h_count": "关注连续驾驶时长",
+    }.get(field, "复核报警证据并完成处置")
+
+
+async def build_vehicle_local_profile(
+    db: AsyncSession,
+    *,
+    plate: str,
+    start_at: datetime,
+    end_at: datetime,
+    alarm_type: str | None = None,
+    event_page: int = 1,
+    event_page_size: int = 20,
+) -> dict[str, Any]:
+    """车辆风险画像：按所选车辆、日期、报警类型统计 vehicle_violation。"""
+    plate_no = str(plate or "").strip()
+    vehicle = (
+        await db.execute(
+            select(Vehicle)
+            .options(
+                selectinload(Vehicle.company),
+                selectinload(Vehicle.fleet),
+                selectinload(Vehicle.driver),
+                selectinload(Vehicle.devices),
+            )
+            .where(Vehicle.plate_no == plate_no)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    scope = [VehicleViolation.plate_no == plate_no]
+    if vehicle is not None:
+        scope.append(VehicleViolation.vehicle_id == int(vehicle.id))
+    disabled = await load_disabled_alarm_type_names(db)
+    conds = [
+        violation_list_visibility(disabled),
+        VehicleViolation.violation_time >= start_at,
+        VehicleViolation.violation_time < end_at,
+        or_(*scope),
+    ]
+    type_names = expand_violation_type_query_names(str(alarm_type or ""))
+    if type_names:
+        conds.append(func.trim(VehicleViolation.violation_type_name).in_(type_names))
+
+    grouped = (
+        await db.execute(
+            select(VehicleViolation.violation_type_name, func.count().label("cnt"))
+            .where(*conds)
+            .group_by(VehicleViolation.violation_type_name)
+        )
+    ).all()
+    counts = _empty_counts()
+    for name, cnt in grouped:
+        counts[classify_local_alarm_field(str(name or ""))] += int(cnt or 0)
+
+    daily_rows = (
+        await db.execute(
+            select(
+                func.date(VehicleViolation.violation_time).label("day"),
+                VehicleViolation.violation_type_name,
+                func.count().label("cnt"),
+            )
+            .where(*conds)
+            .group_by(func.date(VehicleViolation.violation_time), VehicleViolation.violation_type_name)
+            .order_by(func.date(VehicleViolation.violation_time))
+        )
+    ).all()
+    by_day: dict[str, dict[str, int]] = {}
+    for day, name, cnt in daily_rows:
+        key = str(day)
+        bucket = by_day.setdefault(key, _empty_counts())
+        bucket[classify_local_alarm_field(str(name or ""))] += int(cnt or 0)
+    daily_trend: list[dict[str, Any]] = []
+    cursor = start_at.date()
+    last_day = (end_at - timedelta(seconds=1)).date()
+    while cursor <= last_day:
+        key = cursor.isoformat()
+        bucket = by_day.get(key) or _empty_counts()
+        overtime = (
+            _as_int(bucket.get("over_3h_count"))
+            + _as_int(bucket.get("over_4h_count"))
+            + _as_int(bucket.get("over_6h_count"))
+        )
+        daily_trend.append(
+            {
+                "date": key[5:],
+                "score": risk_score_from_counts(bucket),
+                "overtime_count": overtime,
+                **bucket,
+            }
+        )
+        cursor += timedelta(days=1)
+
+    page = max(1, int(event_page or 1))
+    size = max(1, min(2000, int(event_page_size or 20)))
+    event_total = int(
+        (
+            await db.execute(select(func.count(VehicleViolation.id)).where(*conds))
+        ).scalar_one()
+        or 0
+    )
+    events_rows = (
+        await db.execute(
+            select(VehicleViolation)
+            .where(*conds)
+            .order_by(VehicleViolation.violation_time.desc(), VehicleViolation.id.desc())
+            .offset((page - 1) * size)
+            .limit(size)
+        )
+    ).scalars().all()
+    events = []
+    for row in events_rows:
+        raw_name = str(row.violation_type_name or "").strip() or "安全报警"
+        type_name = aggregate_alarm_type_display_name(raw_name) or raw_name
+        when = row.violation_time.strftime("%Y-%m-%d %H:%M:%S") if row.violation_time else "—"
+        events.append(
+            {
+                "vehicle": plate_no,
+                "event": type_name,
+                "time": when,
+                "rule": type_name,
+                "metric": _risk_indicator_label(row.risk_level),
+                "advice": _event_advice(type_name),
+                "record": str(row.status or "—"),
+            }
+        )
+
+    device_no = ""
+    if vehicle is not None and vehicle.devices:
+        main = next((d for d in vehicle.devices if d.is_main), vehicle.devices[0])
+        device_no = str(main.device_no or "").strip()
+    item = {
+        **counts,
+        "plate_no": plate_no,
+        "car_id": int(vehicle.id) if vehicle is not None else None,
+        "tid": device_no,
+        "vin": (vehicle.vin if vehicle else None) or "—",
+        "company_name": (vehicle.company.name if vehicle and vehicle.company else None) or "—",
+        "vehicle_type": (vehicle.vehicle_type if vehicle else None) or "—",
+        "driver_name": (
+            (vehicle.driver_name or (vehicle.driver.name if vehicle and vehicle.driver else None))
+            if vehicle
+            else None
+        )
+        or "—",
+        "total_alarm_count": total_alarm_count(counts),
+    }
+    item["risk_score"] = risk_score_from_counts(item)
+    item["risk_level"] = risk_level_from_score(item["risk_score"])
+    item["radar"] = radar_values(item)
+    period_text = f"{start_at.strftime('%Y-%m-%d')}~{(end_at - timedelta(seconds=1)).strftime('%Y-%m-%d')}"
+    payload = build_profile_payload(
+        dimension="vehicle",
+        mode="range",
+        items=[item],
+        meta={"source": "local_violation", "period": period_text, "week_ends": []},
+    )
+    payload["daily_trend"] = daily_trend
+    payload["events"] = events
+    payload["event_total"] = event_total
+    payload["event_page"] = page
+    payload["event_page_size"] = size
+    payload["alarm_rank_period"] = {
+        "start_at": start_at.isoformat(sep=" "),
+        "end_at": (end_at - timedelta(seconds=1)).isoformat(sep=" "),
+    }
+    if alarm_type:
+        payload["alarm_type"] = str(alarm_type).strip()
+    return payload
+
+
 async def query_risk_profile(
     db: AsyncSession,
     *,
@@ -1447,6 +1644,9 @@ async def query_risk_profile(
     driver_name: str | None = None,
     start_date: str | None = None,
     end_date: str | None = None,
+    alarm_type: str | None = None,
+    event_page: int = 1,
+    event_page_size: int = 20,
     x_org_id: str | None = None,
     x_user_id: str | None = None,
 ) -> dict[str, Any]:
@@ -1489,6 +1689,30 @@ async def query_risk_profile(
         mapped = car_id_by_plate.get(only_plate)
         if mapped:
             filter_car_id = int(mapped)
+
+    if dimension == "vehicle":
+        if len(filter_plates) != 1:
+            raise HTTPException(status_code=400, detail="请选择车辆后再统计")
+        dt_range = local_alarm_period_range(
+            mode="weekly",
+            start_date=start_date,
+            end_date=end_date,
+        )
+        if dt_range is None:
+            raise HTTPException(status_code=400, detail="请选择开始或结束日期后再查询")
+        start_at, end_at = dt_range
+        payload = await build_vehicle_local_profile(
+            db,
+            plate=next(iter(filter_plates)),
+            start_at=start_at,
+            end_at=end_at,
+            alarm_type=alarm_type,
+            event_page=event_page,
+            event_page_size=event_page_size,
+        )
+        return await attach_vehicle_obd_indicators(
+            db, payload, plates=filter_plates
+        )
 
     meta: dict[str, Any] = {"source": "weekly", "period": None, "week_ends": [], "requested_period": None}
     use_local_company_alarms = dimension == "company" and bool(

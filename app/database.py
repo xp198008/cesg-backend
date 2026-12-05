@@ -85,6 +85,17 @@ async def init_models() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         try:
+            if "sqlite" in DATABASE_URL:
+                await conn.exec_driver_sql(
+                    "INSERT OR IGNORE INTO app_run_mode (id, mode, remark) VALUES (1, 1, '验收模式')"
+                )
+            else:
+                await conn.exec_driver_sql(
+                    "INSERT IGNORE INTO app_run_mode (id, mode, remark) VALUES (1, 1, '验收模式')"
+                )
+        except Exception:
+            pass
+        try:
             await conn.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_vv_status_time_id "
                 "ON vehicle_violation (status, violation_time, id)"
@@ -353,7 +364,7 @@ async def init_models() -> None:
                     )
                 if "min_interval_minutes" not in names:
                     await conn.exec_driver_sql(
-                        "ALTER TABLE alarm_type_dict ADD COLUMN min_interval_minutes INTEGER DEFAULT 15"
+                        "ALTER TABLE alarm_type_dict ADD COLUMN min_interval_minutes INTEGER DEFAULT 30"
                     )
                 if "status" not in names:
                     await conn.exec_driver_sql(
@@ -499,6 +510,21 @@ async def init_models() -> None:
                     )
             except Exception:
                 pass
+
+    try:
+        import asyncio
+
+        from app.jt808_fault_code import ensure_jt808_fault_codes_sync
+
+        await asyncio.to_thread(ensure_jt808_fault_codes_sync)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("808 车辆故障码字典初始化失败: %s", exc)
+    else:
+        try:
+            async with engine.begin() as conn:
+                await conn.exec_driver_sql("DROP TABLE IF EXISTS vehicle_fault_code")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("移除 CESG 车辆故障码表失败: %s", exc)
 
 
 async def get_db():

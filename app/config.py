@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     app_port: int = 8100
 
     # 浏览器 CORS / 来源校验白名单（逗号分隔）。空则用 app.security 内置默认。
-    cors_origins: str = "https://cs.v2xcloud.com,https://113.207.68.96,http://localhost:5173,http://127.0.0.1:5173"
+    cors_origins: str = "https://cs.v2xcloud.com,https://10.1.7.1,http://10.1.7.1,https://113.207.68.96,http://localhost:5173,http://127.0.0.1:5173"
     # 现网 HTTPS 必须为 true；本地 HTTP 调试可设 COOKIE_SECURE=0
     cookie_secure: bool = True
 
@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     # 必须由环境变量 / .env 提供，源码不写默认口令
     jt808_mysql_password: str = ""
     jt808_mysql_database: str = "jt808"
+    # 808 立即拍照(0x0801)落盘目录，对应库里 /download/photo/... 去掉 /download
+    jt808_photo_root: str = "/home/huanwei/jt808/jt808_server/files"
     # 代登口令 AES-256-GCM 密钥；空则读/生成 backend/data/.cesg_secret_key
     cesg_secret_key: str = ""
 
@@ -78,12 +80,17 @@ class Settings(BaseSettings):
     obd_redis_key_pattern: str = "*_OBD"
     # 时速低于该值（km/h）不处理
     obd_min_speed_kmh: float = 10.0
+    # 超出设定限速达到该值以上才算超速。限速 55 时，56 及以下不报。
+    obd_overspeed_margin_kmh: float = 1.0
     # 时速高于该值（km/h）视为 OBD/GPS 毛刺，按误报处理、不进待处理
     obd_max_speed_kmh: float = 120.0
     # OBD 读数 / 坐标快照超过该秒数视为过期，跳过判定
     obd_stale_seconds: int = 300
     # 限速折线的命中缓冲带（米）：车距折线多远内算"在该路段上"
     obd_polyline_buffer_m: float = 30.0
+    # 车旁这个距离内如果有两条以上限速，GPS 可能把高速和普通路判混。
+    # 这时用其中较高的限速，车速不超过它就不报。
+    obd_rule_snap_m: float = 160.0
     # OBD 地图超速：是否调用 808 apicode 1303 写入 tgps_car_alarm（会话结束时）
     obd_speed_push_1303_enabled: bool = True
     # 单次持续超速会话最长秒数；超时强制落库 1303 并开新会话（默认 15 分钟）

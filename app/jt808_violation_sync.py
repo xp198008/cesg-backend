@@ -22,6 +22,7 @@ from app.config import settings
 from app.alarm_type_gate import alarm_type_name_is_enabled, load_enabled_alarm_type_names
 from app.models import OrgCompany, VehicleViolation
 from app.violation_alert_cache import push_violation_alert, violation_alert_payload
+from app.violation_filters import is_camera_obstruction_alarm_name
 
 logger = logging.getLogger(__name__)
 
@@ -354,7 +355,12 @@ async def notify_violation_created(db: AsyncSession, row: VehicleViolation) -> N
         if (getattr(row, "status", None) or "").strip() in ("", "待处理"):
             enabled_names = await load_enabled_alarm_type_names(db)
             type_name = (getattr(row, "violation_type_name", None) or "").strip()
-            if alarm_type_name_is_enabled(type_name, enabled_names):
+            if is_camera_obstruction_alarm_name(type_name):
+                logger.info(
+                    "跳过遮挡摄像头弹窗/声音 plate=%s",
+                    (getattr(row, "plate_no", None) or "-"),
+                )
+            elif alarm_type_name_is_enabled(type_name, enabled_names):
                 push_violation_alert(violation_alert_payload(row))
             else:
                 logger.info(

@@ -22,6 +22,7 @@ from app.jt808_vehicle import _connect_mysql
 from app.jt808_violation_sync import lookup_company_name, notify_violation_created
 from app.models import Jt808AlarmSyncState, VehicleViolation
 from app.timeutil import china_now_naive
+from app.violation_address_fill import ensure_violation_address
 from app.violation_filters import is_tamper_alarm_name
 
 logger = logging.getLogger(__name__)
@@ -156,6 +157,10 @@ async def sync_tamper_alarms_once() -> SyncResult:
             )
             db.add(row)
             await db.flush()
+            try:
+                await ensure_violation_address(db, row)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("防拆报警地址补全失败 ext_id=%s: %s", ext_id, exc)
             await notify_violation_created(db, row)
             result.inserted += 1
         await _upsert_state(db, _SOURCE, start_at, end_at, result)

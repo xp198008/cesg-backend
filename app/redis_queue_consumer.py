@@ -20,7 +20,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select
 from app.db_upsert import upsert_stmt
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -73,6 +73,42 @@ _TS_KEYS = (
     "ts", "timestamp", "time", "gpstime", "gpsTime", "report_time",
     "reportTime", "时间戳", "时间",
 )
+
+
+# 固件四档 CAN 未锁定时塞进 41 01 的占位码，不是车上真实故障。
+_PLACEHOLDER_FAULT = "6E000301"
+
+
+def _without_placeholder_fault(code: str) -> str:
+    kept = []
+    for token in str(code or "").split(","):
+        text = token.strip()
+        if not text:
+            continue
+        hexed = "".join(ch for ch in text.upper() if ch in "0123456789ABCDEF")
+        if hexed == _PLACEHOLDER_FAULT:
+            continue
+        kept.append(text)
+    return ",".join(kept)
+
+
+def _fault_code_value(data: dict) -> Any:
+    """41 01 的故障码在 listGZM 里，不是 fault_code。"""
+    picked = _pick(data, _FAULT_CODE_KEYS)
+    if isinstance(picked, (list, tuple)):
+        text = ",".join(str(item).strip() for item in picked if str(item).strip())
+        return text or None
+    if picked is not None:
+        return picked
+    raw = data.get("listGZM")
+    if raw is None:
+        raw = data.get("listGzm")
+    if isinstance(raw, (list, tuple)):
+        text = ",".join(str(item).strip() for item in raw if str(item).strip())
+        return text or None
+    if raw not in (None, ""):
+        return raw
+    return None
 
 
 def _pick(data: dict, keys: tuple[str, ...]) -> Any:
@@ -205,18 +241,55 @@ async def _handle_fault(db: AsyncSession, data: dict, raw_text: str) -> None:
     device_no = _pick(data, _DEVICE_KEYS)
     plate_raw = _pick(data, _PLATE_KEYS)
     report_time = _parse_ts(_pick(data, _TS_KEYS)) or china_now_naive()
-    fault_code = _pick(data, _FAULT_CODE_KEYS)
+    fault_code = _fault_code_value(data)
     fault_level = _normalize_fault_level(_pick(data, _FAULT_LEVEL_KEYS))
+    code = str(fault_code).strip() if fault_code is not None else ""
+    # 空心跳和 CAN 未锁定占位码都不进故障记录。
+    code = _without_placeholder_fault(code)
+    if not code:
+        return
 
     vehicle_id, plate_from_vehicle, company_id = await _resolve_vehicle(db, str(device_no or ""))
-    plate_no = str(plate_raw or plate_from_vehicle or "") or None
+    plate_no = str(plate_raw or plate_from_vehicle or "").strip() or None
+    device_text = str(device_no).strip() if device_no is not None else ""
+
+    keys = []
+    if vehicle_id:
+        keys.append(VehicleFaultLive.vehicle_id == int(vehicle_id))
+    if device_text:
+        keys.append(VehicleFaultLive.device_no == device_text)
+    if plate_no:
+        keys.append(VehicleFaultLive.plate_no == plate_no)
+    existing = None
+    if keys and code:
+        existing = (
+            await db.execute(
+                select(VehicleFaultLive)
+                .where(or_(*keys), VehicleFaultLive.fault_code == code)
+                .order_by(VehicleFaultLive.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            if existing.report_time is None or report_time >= existing.report_time:
+                existing.report_time = report_time
+            if device_text and not existing.device_no:
+                existing.device_no = device_text
+            if plate_no and not existing.plate_no:
+                existing.plate_no = plate_no
+            if vehicle_id and not existing.vehicle_id:
+                existing.vehicle_id = vehicle_id
+            if company_id and not existing.company_id:
+                existing.company_id = company_id
+            await db.flush()
+            return
 
     row = VehicleFaultLive(
-        device_no=str(device_no) if device_no is not None else None,
+        device_no=device_text or None,
         plate_no=plate_no,
         vehicle_id=vehicle_id,
         company_id=company_id,
-        fault_code=str(fault_code) if fault_code is not None else None,
+        fault_code=code or None,
         fault_level=fault_level,
         report_time=report_time,
         handled=False,
@@ -437,7 +510,12 @@ async def _handle_obd(db: AsyncSession, data: dict, raw_text: str, energy_type: 
 async def _purge_old_faults(db: AsyncSession) -> int:
     cutoff = china_now_naive() - timedelta(hours=int(settings.redis_queue_fault_ttl_hours))
     result = await db.execute(
-        delete(VehicleFaultLive).where(VehicleFaultLive.created_at < cutoff)
+        delete(VehicleFaultLive).where(
+            or_(
+                and_(VehicleFaultLive.report_time.is_not(None), VehicleFaultLive.report_time < cutoff),
+                and_(VehicleFaultLive.report_time.is_(None), VehicleFaultLive.created_at < cutoff),
+            )
+        )
     )
     deleted = result.rowcount or 0
     if deleted:

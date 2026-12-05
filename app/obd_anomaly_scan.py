@@ -6,11 +6,13 @@
 
 GPS 现势来自 ``tgps_car``，当天轨迹来自 ``tgps_data_YYYYMMDD``。
 只认 5 < GPS车速 < 120。
-OBD 最后时间取 Redis ``{tid}_OBD``、CESG 能耗快照、808 油/电 OBD 表中最新的一条。
+OBD 最后时间取 Redis ``{tid}_OBD``（41 02 车速）、``{tid}_GZM``（41 01 故障）、
+CESG 能耗快照、808 油/电 OBD 表中最新的一条。扫描日志不算。
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta
 from typing import Any
@@ -417,7 +419,7 @@ def _judge_obd_status(
     """返回 (是否异常, 原因)。"""
     obd_at = obd.get("at") if obd else None
     if kind == "online":
-        # 定位还在、0900 却不是标准油/电 OBD（如 J1939 扫描日志）时，Redis 会停在旧帧。
+        # 41 01 和 41 02 都算收到 OBD。扫描日志两者都不写，Redis 会停在旧时间。
         if obd_at is not None and now - obd_at <= stale_after:
             return False, ""
         if obd_at is None:
@@ -430,10 +432,10 @@ def _judge_obd_status(
     if obd_at is not None and now - obd_at <= stale_after:
         return False, ""
     if obd_at is None:
-        return True, "未收到OBD车速"
+        return True, "未收到OBD数据"
     if obd_at < today_start:
         return True, "当天有过正常GPS车速，但OBD停在昨天或更早"
-    return True, f"OBD车速已停滞超过{stale_minutes}分钟"
+    return True, f"OBD数据已停滞超过{stale_minutes}分钟"
 
 
 def _pick_obd_for_car(
@@ -486,6 +488,130 @@ def _item_from_car(
     }
 
 
+def _merge_obd_contact(
+    obd: dict[str, Any] | None,
+    fault: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """41 02 车速和 41 01 故障都是 OBD 数据，以较新的到达时间为准。"""
+    fault_at = fault.get("at") if fault else None
+    if fault_at and (obd is None or not obd.get("at") or fault_at > obd["at"]):
+        merged = dict(obd or {})
+        merged["at"] = fault_at
+        merged["source"] = fault.get("source") or "redis_gzm"
+        return merged
+    return obd
+
+
+def _gzm_key_variants(device_no: str) -> list[str]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for variant in _terminal_variants(device_no) or [device_no]:
+        candidates = [variant]
+        if variant.isdigit() and len(variant) < 20:
+            candidates.append(variant.zfill(20))
+        for item in candidates:
+            if item and item not in seen:
+                seen.add(item)
+                keys.append(item)
+    return keys
+
+
+def _fault_code_text(data: dict[str, Any]) -> str:
+    listed = data.get("listGZM") or data.get("listGzm") or []
+    if isinstance(listed, list):
+        text = ",".join(str(item).strip() for item in listed if str(item or "").strip())
+        if text:
+            return text
+    for key in ("fault_code", "gzm", "GZM"):
+        one = data.get(key)
+        if one:
+            return str(one).strip()
+    return ""
+
+
+async def live_fault_for_car(car_id: int) -> dict[str, Any]:
+    """按车辆 id 找到终端号，读取 Redis 里已经上报的 41 01 故障码。"""
+
+    def load_tid() -> str:
+        conn = _connect_jt808()
+        try:
+            cur = conn.cursor()
+            info = _cars_by_ids(cur, [int(car_id)]).get(int(car_id)) or {}
+            return str(info.get("device_no") or "").strip()
+        finally:
+            conn.close()
+
+    tid = await asyncio.to_thread(load_tid)
+    code = ""
+    if tid:
+        redis = _new_redis()
+        try:
+            keys = [f"{variant}_GZM" for variant in _gzm_key_variants(tid)]
+            values = await redis.mget(keys) if keys else []
+            for raw in values or []:
+                if not raw:
+                    continue
+                try:
+                    data = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(data, dict):
+                    code = _fault_code_text(data)
+                if code:
+                    break
+        finally:
+            try:
+                await redis.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+    return {"car_id": int(car_id), "tid": tid, "code": code}
+
+
+async def _load_redis_fault(device_nos: list[str]) -> dict[str, dict[str, Any]]:
+    """读取 41 01 写入的 ``{tid}_GZM``，只取到达时间。"""
+    out: dict[str, dict[str, Any]] = {}
+    if not device_nos:
+        return out
+    redis = _new_redis()
+    try:
+        keys: list[str] = []
+        owners: list[str] = []
+        seen: set[str] = set()
+        for device_no in device_nos:
+            for variant in _gzm_key_variants(device_no):
+                key = f"{variant}_GZM"
+                if key in seen:
+                    continue
+                seen.add(key)
+                keys.append(key)
+                owners.append(device_no)
+        if not keys:
+            return out
+        values = await redis.mget(keys)
+        for device_no, raw in zip(owners, values):
+            if raw is None:
+                continue
+            text = raw if isinstance(raw, str) else raw.decode("utf-8", "ignore")
+            try:
+                data = json.loads(text)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            at = _parse_ts(data.get("ts"))
+            if at is None:
+                continue
+            old = out.get(device_no)
+            if old is None or at > old["at"]:
+                out[device_no] = {"at": at, "source": "redis_gzm"}
+    finally:
+        try:
+            await redis.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
 def _better_obd(*cands: dict[str, Any] | None) -> dict[str, Any] | None:
     best: dict[str, Any] | None = None
     for item in cands:
@@ -519,13 +645,17 @@ async def scan_obd_anomaly(
     cars = live_cars + today_cars
     device_nos = [c["device_no"] for c in cars if c.get("device_no")]
     redis_obd = await _load_redis_obd(device_nos)
+    redis_fault = await _load_redis_fault(device_nos)
     energy_obd = await _load_energy_obd(db, device_nos)
     meta = await _load_cesg_meta(db, [c["plate_no"] for c in cars], device_nos)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     items: list[dict[str, Any]] = []
     for car in cars:
-        obd = _pick_obd_for_car(car, redis_obd, energy_obd, obd_808)
+        obd = _merge_obd_contact(
+            _pick_obd_for_car(car, redis_obd, energy_obd, obd_808),
+            redis_fault.get(car.get("device_no") or ""),
+        )
         abnormal, reason = _judge_obd_status(
             now=now,
             today_start=today_start,
@@ -641,6 +771,7 @@ async def check_obd_anomaly_for_car_ids(
     )
     device_nos = [c["device_no"] for c in cars if c.get("device_no")]
     redis_obd = await _load_redis_obd(device_nos)
+    redis_fault = await _load_redis_fault(device_nos)
     energy_obd = await _load_energy_obd(db, device_nos)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     stale_after = timedelta(minutes=max(1, int(stale_minutes)))
@@ -658,7 +789,10 @@ async def check_obd_anomaly_for_car_ids(
                 }
             )
             continue
-        obd = _pick_obd_for_car(car, redis_obd, energy_obd, obd_808)
+        obd = _merge_obd_contact(
+            _pick_obd_for_car(car, redis_obd, energy_obd, obd_808),
+            redis_fault.get(car.get("device_no") or ""),
+        )
         abnormal, reason = _judge_obd_status(
             now=now,
             today_start=today_start,

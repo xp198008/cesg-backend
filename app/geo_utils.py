@@ -107,6 +107,103 @@ def point_in_polygon(lng: float, lat: float, path: list[list[float]]) -> bool:
     return inside
 
 
+def gcj02_to_wgs84(lng: float, lat: float) -> tuple[float, float]:
+    """GCJ02 反算 WGS84，一步近似，误差约 1 米。"""
+    if _out_of_china(lng, lat):
+        return lng, lat
+    g_lng, g_lat = wgs84_to_gcj02(lng, lat)
+    return lng * 2 - g_lng, lat * 2 - g_lat
+
+
+def _path_outside_box(path: list[list[float]], lng: float, lat: float, pad_m: float) -> bool:
+    if not path:
+        return True
+    pad = pad_m / 85000.0
+    lngs = [float(p[0]) for p in path]
+    lats = [float(p[1]) for p in path]
+    return lng < min(lngs) - pad or lng > max(lngs) + pad or lat < min(lats) - pad or lat > max(lats) + pad
+
+
+def closest_point_on_path(
+    lng: float,
+    lat: float,
+    path: list[list[float]],
+) -> tuple[float, float, float, int] | None:
+    """折线上最近点。返回 (lng, lat, 距离米, 线段下标)。"""
+    if not path:
+        return None
+    if len(path) == 1:
+        plng, plat = float(path[0][0]), float(path[0][1])
+        return plng, plat, haversine_m(lng, lat, plng, plat), 0
+    px, py = _to_local_xy(lng, lat, lat)
+    best: tuple[float, float, float, int] | None = None
+    for i in range(len(path) - 1):
+        lng1, lat1 = float(path[i][0]), float(path[i][1])
+        lng2, lat2 = float(path[i + 1][0]), float(path[i + 1][1])
+        x1, y1 = _to_local_xy(lng1, lat1, lat)
+        x2, y2 = _to_local_xy(lng2, lat2, lat)
+        dx, dy = x2 - x1, y2 - y1
+        seg_len_sq = dx * dx + dy * dy
+        if seg_len_sq <= 0:
+            t = 0.0
+        else:
+            t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / seg_len_sq))
+        plng = lng1 + t * (lng2 - lng1)
+        plat = lat1 + t * (lat2 - lat1)
+        dist = haversine_m(lng, lat, plng, plat)
+        if best is None or dist < best[2]:
+            best = (plng, plat, dist, i)
+    return best
+
+
+def snap_gcj_to_road_geometry(
+    lng: float,
+    lat: float,
+    draw_shape_type: str,
+    geometry_json: dict,
+    max_m: float,
+) -> tuple[float, float, float] | None:
+    """把 GCJ02 点收到客户绘制的路段上。
+
+    多边形：已在内部则原样返回；在 max_m 内则收到边界内侧。
+    折线：在 max_m 内则收到折线上。圆和矩形不参与。
+    返回 (lng, lat, 原距离米)，收不进去返回 None。
+    """
+    if not isinstance(geometry_json, dict):
+        return None
+    shape = (draw_shape_type or "").strip().lower()
+    path = geometry_json.get("path") or []
+    if shape not in ("polygon", "polyline") or len(path) < 2:
+        return None
+    if _path_outside_box(path, lng, lat, max_m):
+        return None
+    if shape == "polyline":
+        hit = closest_point_on_path(lng, lat, path)
+        if hit is None or hit[2] > max_m:
+            return None
+        return hit[0], hit[1], hit[2]
+    if len(path) < 3:
+        return None
+    if point_in_polygon(lng, lat, path):
+        return lng, lat, 0.0
+    ring = path
+    if path[0] != path[-1]:
+        ring = list(path) + [path[0]]
+    hit = closest_point_on_path(lng, lat, ring)
+    if hit is None or hit[2] > max_m:
+        return None
+    seg = hit[3]
+    lng1, lat1 = float(ring[seg][0]), float(ring[seg][1])
+    lng2, lat2 = float(ring[seg + 1][0]), float(ring[seg + 1][1])
+    bearing = bearing_deg(lng1, lat1, lng2, lat2)
+    for turn in (90.0, -90.0):
+        for step in (8.0, 15.0, 3.0):
+            cand = offset_point_m(hit[0], hit[1], (bearing + turn) % 360.0, step)
+            if point_in_polygon(cand[0], cand[1], path):
+                return cand[0], cand[1], hit[2]
+    return hit[0], hit[1], hit[2]
+
+
 def point_to_polyline_distance_m(lng: float, lat: float, path: list[list[float]]) -> float:
     """点到折线的最小距离（米）。"""
     if not path:
@@ -128,6 +225,80 @@ def point_to_polyline_distance_m(lng: float, lat: float, path: list[list[float]]
         if d < best:
             best = d
     return best
+
+
+def geometry_distance_m(
+    lng_gcj: float,
+    lat_gcj: float,
+    draw_shape_type: str,
+    geometry_json: dict,
+    *,
+    max_m: float | None = None,
+) -> float | None:
+    """点到规则边界的距离（米）。已在图形内为 0。远于 max_m 时返回 None。"""
+    if not isinstance(geometry_json, dict):
+        return None
+    shape = (draw_shape_type or "").strip().lower()
+    try:
+        if shape == "circle":
+            center = geometry_json.get("center")
+            radius = float(geometry_json.get("radius_m") or 0)
+            if not center or radius <= 0:
+                return None
+            outside = haversine_m(lng_gcj, lat_gcj, float(center[0]), float(center[1])) - radius
+            dist = 0.0 if outside <= 0 else outside
+            if max_m is not None and dist > max_m:
+                return None
+            return dist
+        if shape == "rectangle":
+            sw = geometry_json.get("southwest")
+            ne = geometry_json.get("northeast")
+            if not sw or not ne:
+                return None
+            sw_lng, sw_lat = float(sw[0]), float(sw[1])
+            ne_lng, ne_lat = float(ne[0]), float(ne[1])
+            if sw_lng <= lng_gcj <= ne_lng and sw_lat <= lat_gcj <= ne_lat:
+                return 0.0
+            ring = [
+                [sw_lng, sw_lat],
+                [ne_lng, sw_lat],
+                [ne_lng, ne_lat],
+                [sw_lng, ne_lat],
+                [sw_lng, sw_lat],
+            ]
+            if max_m is not None and _path_outside_box(ring, lng_gcj, lat_gcj, max_m):
+                return None
+            hit = closest_point_on_path(lng_gcj, lat_gcj, ring)
+            if hit is None:
+                return None
+            if max_m is not None and hit[2] > max_m:
+                return None
+            return hit[2]
+        path = geometry_json.get("path") or []
+        if shape == "polygon" and len(path) >= 3:
+            if point_in_polygon(lng_gcj, lat_gcj, path):
+                return 0.0
+            if max_m is not None and _path_outside_box(path, lng_gcj, lat_gcj, max_m):
+                return None
+            ring = path if path[0] == path[-1] else list(path) + [path[0]]
+            hit = closest_point_on_path(lng_gcj, lat_gcj, ring)
+            if hit is None:
+                return None
+            if max_m is not None and hit[2] > max_m:
+                return None
+            return hit[2]
+        if shape == "polyline" and len(path) >= 2:
+            if max_m is not None and _path_outside_box(path, lng_gcj, lat_gcj, max_m):
+                return None
+            hit = closest_point_on_path(lng_gcj, lat_gcj, path)
+            if hit is None:
+                return None
+            if max_m is not None and hit[2] > max_m:
+                return None
+            return hit[2]
+    except (TypeError, ValueError, IndexError):
+        return None
+    return None
 
 
 def geometry_hit(

@@ -2,10 +2,8 @@
 
 规则：
 - admin：不限制；
-- 用户未绑定任何车辆分配规则：可见所属组织树范围内全部车辆；
-- 用户已绑定一条或多条规则：可见这些规则管控车辆的并集，
-  外加所属组织树中「没有车辆分配规则的公司」名下全部车辆
-  （该公司及上级公司里已绑规则的用户也能看到这些车）。
+- 用户未绑定任何车辆分配规则：可见所属公司及下级公司的全部车辆；
+- 用户已绑定一条或多条规则：只可见这些规则里分配的车辆。
 车辆信息修改所属公司后，车辆从其他公司的分配规则中移除，并加入新公司的全部规则。
 新公司没有规则时不挂规则，可见范围走上面的组织树。
 808 监控树在 UI 层按 resolve_monitor_scope 过滤（808 车组权限仍为 company 级）。
@@ -69,29 +67,6 @@ def _effective_user_org_id(user: SysUser) -> int | None:
     if role and role.org_id is not None:
         return int(role.org_id)
     return None
-
-
-async def _vehicles_of_companies_without_alloc_rules(
-    db: AsyncSession,
-    company_ids: set[int],
-) -> set[int]:
-    """所属公司没有车辆分配规则的车辆。这些车对本公司及上级公司全员可见。"""
-    if not company_ids:
-        return set()
-    ruled = (
-        await db.execute(
-            select(VehicleAllocRule.company_id)
-            .where(VehicleAllocRule.company_id.in_(company_ids))
-            .distinct()
-        )
-    ).scalars().all()
-    open_ids = company_ids - {int(cid) for cid in ruled if cid is not None}
-    if not open_ids:
-        return set()
-    rows = (
-        await db.execute(select(Vehicle.id).where(Vehicle.company_id.in_(open_ids)))
-    ).scalars().all()
-    return {int(vid) for vid in rows}
 
 
 async def sync_vehicle_alloc_for_company(
@@ -172,14 +147,7 @@ async def _resolve_scope_vehicle_ids(db: AsyncSession, user: SysUser) -> tuple[s
                 )
             )
         ).scalars().all()
-        scoped = {int(vid) for vid in vehicle_ids}
-        org_id = _effective_user_org_id(user)
-        if org_id is not None:
-            from app.org_scope import collect_org_company_subtree_ids
-
-            subtree = await collect_org_company_subtree_ids(db, org_id)
-            scoped |= await _vehicles_of_companies_without_alloc_rules(db, subtree)
-        return scoped, False
+        return {int(vid) for vid in vehicle_ids}, False
 
     org_id = _effective_user_org_id(user)
     if org_id is None:
@@ -243,7 +211,7 @@ async def resolve_allowed_vehicle_ids(
     与 monitor-scope / 业务说明对齐：
     - admin：None（不限制）
     - 未绑定分配规则：所属组织树内车辆
-    - 已绑定规则：规则管控车辆，加上组织树里没有分配规则的公司的车辆
+    - 已绑定规则：只含规则里分配的车辆
     """
     if user_id is None:
         return None

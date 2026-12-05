@@ -33,6 +33,7 @@ from app.models import (
 )
 from app.org_scope import collect_org_company_subtree_ids, require_x_org_id_header
 from app.plate_util import norm_plate
+from app.vehicle_active import business_row_visible_clause
 from app.routers.api_violation import _row_out_enriched
 from app.timeutil import china_now_naive
 from app.vehicle_alloc_scope import parse_user_id_header, resolve_allowed_plate_nos
@@ -181,7 +182,10 @@ async def _scoped_manual_query(
     x_user_id: str | None,
 ):
     """仅人工录入；不做安全管理那套媒体证据过滤。"""
-    q = select(VehicleViolation).where(VehicleViolation.source == SOURCE_MANUAL)
+    q = select(VehicleViolation).where(
+        VehicleViolation.source == SOURCE_MANUAL,
+        business_row_visible_clause(VehicleViolation.vehicle_id, VehicleViolation.plate_no),
+    )
     if x_org_id:
         root = require_x_org_id_header(x_org_id)
         exists = await db.scalar(select(OrgCompany.id).where(OrgCompany.id == root).limit(1))

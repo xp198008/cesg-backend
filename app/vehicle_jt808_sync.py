@@ -11,7 +11,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 
 from app import jt808_vehicle
 from app.config import settings
@@ -123,7 +123,17 @@ class VehicleJt808SyncScheduler:
             rows = (
                 await db.execute(
                     select(Vehicle.id, Vehicle.jt808_sync_old_device_no, Vehicle.plate_no)
-                    .where(pending_filter)
+                    .where(
+                        pending_filter,
+                        or_(
+                            Vehicle.status.is_(None),
+                            and_(
+                                ~Vehicle.status.in_(("已删除", "deleted")),
+                                ~Vehicle.status.like("已删除,%"),
+                                ~Vehicle.status.like("deleted,%"),
+                            ),
+                        ),
+                    )
                     .order_by(Vehicle.id.asc())
                     .limit(batch)
                 )
@@ -149,6 +159,13 @@ class VehicleJt808SyncScheduler:
                 vehicle = await db.get(Vehicle, int(vid))
                 if vehicle is None:
                     skipped += 1
+                    continue
+                status_head = (vehicle.status or "").split(",")[0].strip()
+                if status_head in ("已删除", "deleted"):
+                    skipped += 1
+                    vehicle.jt808_sync_status = STATUS_SUCCESS
+                    vehicle.jt808_sync_error = None
+                    await db.commit()
                     continue
                 vehicle.jt808_sync_try_count = int(vehicle.jt808_sync_try_count or 0) + 1
                 vehicle.jt808_sync_at = china_now_naive()

@@ -262,6 +262,11 @@ def build_session_alarm_payload(session: OverspeedSession) -> dict[str, Any]:
     }
 
 
+async def push_stored_car_alarm_1303(payload: dict[str, Any]) -> bool:
+    """图片车速核验通过后再推 1303。payload 与 build_session_alarm_payload 相同。"""
+    return await _push_payload(payload)
+
+
 async def _push_payload(payload: dict[str, Any]) -> bool:
     if not getattr(settings, "obd_speed_push_1303_enabled", True):
         return False

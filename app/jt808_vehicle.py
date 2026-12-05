@@ -136,23 +136,39 @@ def _channel_num(n) -> int:
     return min(n, 32)
 
 
+def _explicit_channel_numbers(data: dict) -> list[int] | None:
+    """设备通道明细。返回 None 表示没有明细，沿用通道数；空列表表示一台摄像头都没装。"""
+    raw = data.get("channels")
+    if not isinstance(raw, (list, tuple)):
+        return None
+    nums: list[int] = []
+    for item in raw:
+        text = str(item or "").strip().upper()
+        num = text[2:] if text.startswith("CH") else text
+        if not num.isdigit():
+            continue
+        n = int(num)
+        if 1 <= n <= 32:
+            nums.append(n)
+    return sorted(set(nums))
+
+
 def _channel_num_from_data(data: dict) -> int:
-    """综合 channel_count、channels、device_channel_no 计算 808 通道数。"""
+    """808 通道数 = 实际勾选的摄像头路数，不按最大通道号补空通道。"""
+    explicit = _explicit_channel_numbers(data)
+    if explicit is not None:
+        return min(len(explicit), 32)
     n = 0
     try:
         n = int(data.get("channel_count") or 0)
     except (TypeError, ValueError):
         n = 0
-    raw = data.get("channels")
-    if isinstance(raw, (list, tuple)) and raw:
-        n = max(n, len(raw))
-    try:
-        dno = int(data.get("device_channel_no") or 0)
-        if dno > 0:
-            n = max(n, dno)
-    except (TypeError, ValueError):
-        pass
-    return _channel_num(n)
+    if n <= 0:
+        try:
+            n = int(data.get("device_channel_no") or 0)
+        except (TypeError, ValueError):
+            n = 0
+    return _channel_num(n) if n > 0 else 0
 
 
 # 体积/容量类字段：同步 808 时去掉末尾单位（如 100L → 100）
@@ -600,7 +616,7 @@ async def _sync_upsert(data: dict, trace: dict | None = None) -> bool | None:
         else:
             car_id = await _lookup_car_id(dev)
 
-    await asyncio.to_thread(_sync_channels_mysql, tid, _channel_num_from_data(data), car_id)
+    await asyncio.to_thread(_sync_channels_mysql, tid, data, car_id)
     logger.info("JT808 1251 车辆同步成功 vehicle_id=%s tid=%s carno=%s", data.get("id"), tid, plate)
     return True
 
@@ -840,8 +856,14 @@ def _mysql_ensure_car(tid: str, carno: str, sim: str, group_id: int) -> int | No
         conn.close()
 
 
-def _sync_channels_mysql(tid: str, ch: int, car_id: int | None = None) -> None:
-    """1251 不维护通道明细时，经隧道补充 tgps_car_tdh。"""
+def _sync_channels_mysql(tid: str, data: dict, car_id: int | None = None) -> None:
+    """按实际勾选的通道号写入 tgps_car_tdh。只装 2 号摄像头时只写 2 号，不补一个黑屏的 1 号。"""
+    explicit = _explicit_channel_numbers(data)
+    if explicit is None:
+        ch = _channel_num_from_data(data)
+        channels = list(range(1, ch + 1)) if ch > 0 else []
+    else:
+        channels = explicit
     conn = _connect_mysql()
     if conn is None:
         return
@@ -851,11 +873,15 @@ def _sync_channels_mysql(tid: str, ch: int, car_id: int | None = None) -> None:
             if cid is None:
                 return
             cur.execute("delete from tgps_car_tdh where car_id=%s", (cid,))
-            for t in range(1, ch + 1):
+            for t in channels:
                 cur.execute(
                     "insert into tgps_car_tdh(car_id,tdh,name) values(%s,%s,%s)",
-                    (cid, t, f"CH-{t}"),
+                    (cid, str(t), f"CH-{t}"),
                 )
+            cur.execute(
+                "update tgps_car set channel_num=%s where id=%s",
+                (len(channels), cid),
+            )
         conn.commit()
     except Exception as e:  # noqa: BLE001
         try:

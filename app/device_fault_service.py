@@ -24,6 +24,7 @@ from app.models import (
 )
 from app.plate_util import norm_plate
 from app.timeutil import china_now_naive
+from app.vehicle_active import business_row_visible_clause
 
 _logger = logging.getLogger(__name__)
 _BACKEND_ROOT = Path(__file__).resolve().parent.parent
@@ -466,7 +467,9 @@ async def get_merged_device_manual_fault_list(
     page: int = 1,
     page_size: int = 20,
 ) -> tuple[list[dict], int]:
-    qd = select(JtDeviceFault)
+    qd = select(JtDeviceFault).where(
+        business_row_visible_clause(JtDeviceFault.vehicle_id, JtDeviceFault.plate_no)
+    )
     qd = _apply_device_fault_filters(
         qd,
         terminal_id=terminal_id,
@@ -478,7 +481,9 @@ async def get_merged_device_manual_fault_list(
         handle_status=handle_status,
         receipt_eligible_only=receipt_eligible_only,
     )
-    qm = select(ManualFaultReport)
+    qm = select(ManualFaultReport).where(
+        business_row_visible_clause(ManualFaultReport.vehicle_id, ManualFaultReport.plate_no)
+    )
     qm = _apply_manual_fault_filters(
         qm,
         plate_no_contains=plate_no_contains,

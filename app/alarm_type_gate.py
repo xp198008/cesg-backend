@@ -112,6 +112,17 @@ def _strip_type_level_suffix(name: str) -> str:
     return _LEVEL_STRIP_RE.sub("", (name or "").strip()).strip()
 
 
+def aggregate_alarm_type_display_name(name: str | None) -> str:
+    """与安全监控报警类型下拉一致：去掉末尾一/二/三级，OBD超速并入「超速报警」。"""
+    text = (name or "").strip()
+    if not text:
+        return ""
+    base = _strip_type_level_suffix(text) or text
+    if _is_speeding_type_base(base):
+        return "超速报警"
+    return base
+
+
 def _is_speeding_type_base(base: str) -> bool:
     text = (base or "").strip()
     if not text:
@@ -206,6 +217,20 @@ def _prior_insufficient_evidence_false_alarm_clause():
     )
 
 
+def interval_match_type_names(type_name: str, extra: list[str] | None = None) -> list[str]:
+    """间隔判定：同基名的一/二/三级及别名视为同一类型。"""
+    names: set[str] = set()
+    for raw in [type_name, *(extra or [])]:
+        text = (raw or "").strip()
+        if not text:
+            continue
+        base = _strip_type_level_suffix(text) or text
+        names.update(_expand_one_violation_type_query_name(base))
+        names.update(disabled_alarm_type_name_aliases(text))
+        names.update(disabled_alarm_type_name_aliases(base))
+    return [name for name in names if name]
+
+
 async def _within_min_interval(
     db: AsyncSession,
     *,
@@ -214,6 +239,7 @@ async def _within_min_interval(
     alarm_time: datetime,
     minutes: int,
     ignore_insufficient_false_alarm: bool = False,
+    exclude_id: int | None = None,
 ) -> bool:
     if minutes <= 0 or vehicle_id is None or alarm_time is None:
         return False
@@ -224,10 +250,12 @@ async def _within_min_interval(
     # 下界用「> since」：距上次满整分钟（如 15 分钟）时允许再入，避免卡在边界永远被挡
     conds = [
         VehicleViolation.vehicle_id == vehicle_id,
-        VehicleViolation.violation_type_name.in_(names),
+        func.trim(VehicleViolation.violation_type_name).in_(names),
         VehicleViolation.violation_time > since,
         VehicleViolation.violation_time <= alarm_time,
     ]
+    if exclude_id is not None:
+        conds.append(VehicleViolation.id != int(exclude_id))
     if ignore_insufficient_false_alarm:
         conds.append(not_(_prior_insufficient_evidence_false_alarm_clause()))
     exists = await db.scalar(select(VehicleViolation.id).where(*conds).limit(1))
@@ -268,11 +296,7 @@ async def evaluate_alarm_type_ingest(
             "risk_level": risk_level_from_alarm_type(row, name),
         }
     interval = int(row.min_interval_minutes or 0)
-    interval_names = [name]
-    for alias in interval_type_names or []:
-        alias_n = (alias or "").strip()
-        if alias_n and alias_n not in interval_names:
-            interval_names.append(alias_n)
+    interval_names = interval_match_type_names(name, interval_type_names)
     if await _within_min_interval(
         db,
         vehicle_id=vehicle_id,

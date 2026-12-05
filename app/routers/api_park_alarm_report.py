@@ -14,6 +14,7 @@ from app.amap_regeo import resolve_address_gcj02
 from app.database import get_db
 from app.jt808_park_alarm_sync import TABLE_NAME, _connect, _ensure_table
 from app.models import PrivateMapRule, Vehicle
+from app.vehicle_active import load_disabled_plate_nos
 from app.vehicle_alloc_scope import parse_user_id_header, resolve_allowed_plate_nos
 
 logger = logging.getLogger(__name__)
@@ -64,7 +65,8 @@ async def park_alarm_report(
     if allowed is not None and not allowed:
         return {"ok": True, "total": 0, "items": [], "page": page, "page_size": page_size}
 
-    selected = [p.strip() for p in (plates or "").split(",") if p.strip()]
+    disabled_plates = await load_disabled_plate_nos(db)
+    selected = [p.strip() for p in (plates or "").split(",") if p.strip() and p.strip() not in disabled_plates]
     if selected:
         if allowed is not None:
             selected = [p for p in selected if p in allowed]
@@ -72,7 +74,7 @@ async def park_alarm_report(
                 return {"ok": True, "total": 0, "items": [], "page": page, "page_size": page_size}
         plate_filter = selected
     else:
-        plate_filter = sorted(allowed) if allowed is not None else None
+        plate_filter = sorted(p for p in allowed if p not in disabled_plates) if allowed is not None else None
 
     start_dt = _parse_day_start(start_date)
     end_dt = _parse_day_start(end_date)
@@ -95,6 +97,10 @@ async def park_alarm_report(
         placeholders = ", ".join(["%s"] * len(plate_filter))
         where.append(f"`plate_no` IN ({placeholders})")
         params.extend(plate_filter)
+    elif disabled_plates:
+        placeholders = ", ".join(["%s"] * len(disabled_plates))
+        where.append(f"`plate_no` NOT IN ({placeholders})")
+        params.extend(sorted(disabled_plates))
 
     where_sql = " AND ".join(where)
     offset = (page - 1) * page_size

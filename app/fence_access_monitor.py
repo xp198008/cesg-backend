@@ -5,7 +5,7 @@
 - 禁出范围：车从范围内驶出范围外 → 禁出报警
 
 坐标与电子围栏一致（定位 WGS84，围栏几何 GCJ02）。首次见到某车与某范围的组合只记状态，不补历史报警。
-报警无现场照片，处理页按 OBD 超速的数据面板展示。
+落库后按 OBD 超速同样规则抓拍，处理页按数据面板展示。
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from app.alarm_type_gate import (
 from app.database import AsyncSessionLocal
 from app.geo_utils import geometry_hit, wgs84_to_gcj02
 from app.jt808_violation_sync import lookup_company_name, notify_violation_created
+from app.overspeed_evidence import schedule_overspeed_evidence
 from app.models import AlarmTypeDict, FenceAccessState, MapRuleCategory, PrivateMapRule, Vehicle, VehicleLocation, VehicleViolation
 from app.timeutil import china_now_naive
 
@@ -41,7 +42,7 @@ ALARM_ENTER = "禁入报警"
 ALARM_EXIT = "禁出报警"
 _FENCE_SHAPES = frozenset({"circle", "rectangle", "polygon"})
 _STALE_SECONDS = 180
-_INTERVAL_MINUTES = 15
+_INTERVAL_MINUTES = 30
 
 
 @dataclass
@@ -156,6 +157,7 @@ async def run_fence_access_once() -> FenceAccessRunResult:
                 await db.execute(select(Vehicle).where(Vehicle.id.in_(list(vehicle_ids))))
             ).scalars().all()
             vehicle_by_id = {int(row.id): row for row in vehicles}
+            pending_shots: list[tuple[int, str, str, str]] = []
 
             for (vid, rule_id), (rule, kind, cat) in links.items():
                 loc = loc_by_vehicle.get(vid)
@@ -262,6 +264,9 @@ async def run_fence_access_once() -> FenceAccessRunResult:
                 db.add(row)
                 await db.flush()
                 await notify_violation_created(db, row)
+                pending_shots.append(
+                    (int(row.id), str(row.terminal_id or ""), str(row.plate_no or ""), ext_id)
+                )
                 result.inserted += 1
                 if len(result.detail) < 20:
                     result.detail.append(
@@ -272,6 +277,13 @@ async def run_fence_access_once() -> FenceAccessRunResult:
                         }
                     )
             await db.commit()
+            for shot_id, shot_tid, shot_plate, shot_ext in pending_shots:
+                schedule_overspeed_evidence(
+                    violation_id=shot_id,
+                    terminal_id=shot_tid,
+                    plate_no=shot_plate,
+                    external_alarm_id=shot_ext,
+                )
     except Exception as exc:  # noqa: BLE001
         result.errors += 1
         result.error = str(exc)

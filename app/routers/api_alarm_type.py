@@ -77,7 +77,7 @@ async def _ensure_unique_type_name(db: AsyncSession, type_name: str, exclude_id:
 
 class AlarmTypeCreateIn(BaseModel):
     type_name: str = Field(..., min_length=1, max_length=64)
-    min_interval_minutes: int = Field(15, ge=0)
+    min_interval_minutes: int = Field(30, ge=0)
     status: str = Field("启用")
     safety_level: str = Field("中")
     description: str | None = Field(None, max_length=2000)
@@ -169,7 +169,7 @@ async def alarm_type_reset_from_jt808(db: AsyncSession = Depends(get_db)):
             description=None,
             alarm_level=_legacy_alarm_level(safety_level_for_alarm_type(name)),
             safety_level=safety_level_for_alarm_type(name),
-            min_interval_minutes=15,
+            min_interval_minutes=30,
             status="启用",
             data_source="jt808",
             ttx_atp_code=None,

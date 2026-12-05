@@ -438,6 +438,21 @@ class Jt808OpenApiClient:
         }
         return await self._post(payload)
 
+    async def take_photo(self, *, device_id: str, channel: int) -> dict[str, Any]:
+        """1219 type=1：下发 0x8801 立即拍照。照片由终端异步上传后入库。"""
+        ch = int(channel)
+        if ch <= 0:
+            raise Jt808OpenApiError("抓拍通道无效")
+        return await self._post(
+            {
+                "apicode": 1219,
+                "lingxtoken": await self.token(),
+                "deviceId": str(device_id or "").strip(),
+                "type": "1",
+                "p1": str(ch),
+            }
+        )
+
     async def upload_history_video(
         self,
         *,

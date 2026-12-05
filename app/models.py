@@ -347,7 +347,7 @@ class AlarmTypeDict(Base):
     description = Column(Text, nullable=True)
     alarm_level = Column(String(16), nullable=False, server_default="中级")
     safety_level = Column(String(8), nullable=False, server_default="中", default="中")
-    min_interval_minutes = Column(Integer, nullable=False, server_default="15", default=15)
+    min_interval_minutes = Column(Integer, nullable=False, server_default="30", default=30)
     status = Column(String(8), nullable=False, server_default="启用", default="启用")
     data_source = Column(String(32), nullable=False, server_default="manual")
     ttx_atp_code = Column(Integer, nullable=True, index=True)
@@ -675,6 +675,30 @@ class VehicleViolation(Base):
     created_at = Column(DateTime, default=china_now_naive, server_default=func.now())
 
 
+class OverspeedEvidence(Base):
+    """OBD 超速报警与抓拍图片的对应关系。一张图片一行。"""
+
+    __tablename__ = "overspeed_evidence"
+    __table_args__ = (
+        UniqueConstraint("violation_id", "channel", name="uq_overspeed_evidence_violation_channel"),
+    )
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    violation_id = Column(Integer, ForeignKey("vehicle_violation.id", ondelete="CASCADE"), nullable=False, index=True)
+    external_alarm_id = Column(String(128), nullable=True, index=True)
+    terminal_id = Column(String(32), nullable=False, default="", server_default="")
+    plate_no = Column(String(16), nullable=False, default="", server_default="")
+    channel = Column(Integer, nullable=False)
+    channel_name = Column(String(64), nullable=False, default="", server_default="")
+    status = Column(String(16), nullable=False, default="pending", server_default="pending")
+    file_rel = Column(String(255), nullable=True)
+    jt808_photo_id = Column(Integer, nullable=True)
+    error = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=china_now_naive, server_default=func.now())
+    saved_at = Column(DateTime, nullable=True)
+
+    violation = relationship("VehicleViolation", backref="overspeed_evidence")
+
+
 class ViolationAiAssessment(Base):
     """主动安全报警 AI 首次评估与罚单建议（与 vehicle_violation 一对一）。"""
 
@@ -977,11 +1001,11 @@ class UserOperationLog(Base):
 
 
 class VehicleFaultLive(Base):
-    """实时故障车辆（来自 Redis QUEUE_GZM 的 LPOP 消费结果）。
+    """车辆上报的当前故障（来自 Redis QUEUE_GZM）。
 
-    与 manual_fault_report（人工报障）和 jt_device_fault（0x0200 报警位）互补，
-    供智慧看板"车辆运行状态"栏展示当前故障车辆汇总与近期列表。
-    TTL 由 redis_queue_fault_ttl_hours 控制，超期自动清理。
+    同一台车同一个故障码只保留一行，再次上报只更新 report_time。
+    与 manual_fault_report（人工报障）和 jt_device_fault（0x0200 报警位）互补。
+    超过 redis_queue_fault_ttl_hours 未再上报的记录会清掉。
     """
 
     __tablename__ = "vehicle_fault_live"
@@ -1176,3 +1200,13 @@ class AlarmBlockedRecord(Base):
     visible_on_platform = Column(Boolean, nullable=False, default=False, server_default="0")
     last_seen_at = Column(DateTime, nullable=False, default=china_now_naive, server_default=func.now(), index=True)
     created_at = Column(DateTime, nullable=False, default=china_now_naive, server_default=func.now())
+
+
+class AppRunMode(Base):
+    """程序运行模式单行表：1=验收模式（默认），0=正常模式。"""
+
+    __tablename__ = "app_run_mode"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    mode = Column(Integer, nullable=False, default=1, server_default="1")
+    remark = Column(String(64), nullable=True)
+    updated_at = Column(DateTime, nullable=False, default=china_now_naive, server_default=func.now())

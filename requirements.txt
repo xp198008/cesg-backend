@@ -13,3 +13,4 @@ openpyxl==3.1.5
 python-dotenv==1.0.1
 python-multipart==0.0.20
 redis==8.0.1
+pillow==11.1.0

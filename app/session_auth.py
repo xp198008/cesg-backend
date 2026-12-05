@@ -37,6 +37,7 @@ _PUBLIC_PREFIXES = (
 _OPS_ONLY_PREFIXES = (
     "/api/obd-speed-check",
     "/api/violation-ai-assess",
+    "/api/obd-status/fault-codes",
 )
 
 
@@ -56,9 +57,12 @@ def is_ops_only_path(path: str) -> bool:
     return any(p == prefix or p.startswith(prefix + "/") for prefix in _OPS_ONLY_PREFIXES)
 
 
-def is_public_path(path: str) -> bool:
+def is_public_path(path: str, method: str = "GET") -> bool:
     p = normalize_api_path(path)
     if p in _PUBLIC_EXACT:
+        return True
+    # 运行模式只公开读取；切换必须登录管理员
+    if p == "/api/run-mode" and (method or "GET").upper() == "GET":
         return True
     for prefix in _PUBLIC_PREFIXES:
         if p == prefix.rstrip("/") or p.startswith(prefix):
@@ -196,7 +200,7 @@ class SessionAuthMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope.get("path") or "/"
-        if is_public_path(path):
+        if is_public_path(path, scope.get("method") or "GET"):
             await self.app(scope, receive, send)
             return
 

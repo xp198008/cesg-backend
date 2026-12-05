@@ -30,6 +30,15 @@ from app.security import CSP_API, cors_origin_list, reject_oversized_paging, san
 from fastapi import HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+
+
+class _NoStoreStaticFiles(StaticFiles):
+    """证据图会原地改写，禁止浏览器沿用旧地址上的缓存。"""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 from sqlalchemy.exc import DataError
 
 from app.config import settings
@@ -75,11 +84,13 @@ from app.routers import (
     api_road_type,
     api_role,
     api_route_plan,
+    api_run_mode,
     api_shortcut,
     api_sms,
     api_user,
     api_vehicle,
     api_vehicle_alloc,
+    api_vehicle_fault_code,
     api_vehicle_type,
     api_vehicle_violation,
     api_video_preview,
@@ -192,6 +203,8 @@ app.include_router(api_user.router)
 app.include_router(api_role.router)
 app.include_router(api_org.router)
 app.include_router(api_vehicle.router)
+app.include_router(api_vehicle_fault_code.router)
+app.include_router(api_vehicle_fault_code.ops_router)
 app.include_router(api_vehicle_type.router)
 app.include_router(api_driver.router)
 app.include_router(api_alarm_type.router)
@@ -208,6 +221,7 @@ app.include_router(api_obd_anomaly.router)
 app.include_router(api_park_alarm_report.router)
 app.include_router(api_violation_ai_assess.router)
 app.include_router(api_permission_menu.router)
+app.include_router(api_run_mode.router)
 app.include_router(api_vehicle_alloc.router)
 app.include_router(api_violation.router)
 app.include_router(api_vehicle_violation.router)
@@ -244,6 +258,14 @@ app.mount(
     "/media/violation-snapshots",
     StaticFiles(directory=str(_violation_snapshot_media_dir)),
     name="violation-snapshots",
+)
+
+_overspeed_evidence_media_dir = Path(__file__).resolve().parent / "data" / "overspeed_evidence"
+_overspeed_evidence_media_dir.mkdir(parents=True, exist_ok=True)
+app.mount(
+    "/media/overspeed-evidence",
+    _NoStoreStaticFiles(directory=str(_overspeed_evidence_media_dir)),
+    name="overspeed-evidence",
 )
 
 
@@ -338,7 +360,10 @@ async def _background_startup_backfill() -> None:
     from app.database import AsyncSessionLocal
     from app.user_online_daily import backfill_login_log_org_names, finalize_stale_open_sessions
     from app.obd_speed_monitor import backfill_abnormal_obd_speed_false_alarms
-    from app.violation_ai_assessment import backfill_insufficient_evidence_false_alarms
+    from app.violation_ai_assessment import (
+        backfill_insufficient_evidence_false_alarms,
+        reopen_camera_obstruction_auto_false_alarms,
+    )
     from app.violation_risk_backfill import apply_alarm_type_safety_levels, backfill_violation_risk_levels
     from app.routers.api_driver import backfill_driver_company_from_vehicles
 
@@ -385,6 +410,21 @@ async def _background_startup_backfill() -> None:
 
     try:
         total = 0
+        for _ in range(20):
+            async with AsyncSessionLocal() as s:
+                n = await reopen_camera_obstruction_auto_false_alarms(s, limit=200)
+                await s.commit()
+            total += n
+            if n <= 0:
+                break
+            await asyncio.sleep(0.5)
+        if total:
+            logger.info("启动回填：遮挡摄像头自动误报已改回待处理 %s 条", total)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("启动回填遮挡摄像头待处理失败: %s", exc)
+
+    try:
+        total = 0
         before_id = None
         for _ in range(80):
             async with AsyncSessionLocal() as s:
@@ -420,6 +460,16 @@ async def _background_startup_backfill() -> None:
 @app.on_event("startup")
 async def _startup() -> None:
     await init_models()
+    try:
+        from app.database import AsyncSessionLocal
+        from app.run_mode import ensure_run_mode_row
+
+        async with AsyncSessionLocal() as s:
+            row = await ensure_run_mode_row(s)
+            await s.commit()
+        logger.info("程序运行模式已就绪：mode=%s", int(row.mode or 1))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("初始化运行模式失败: %s", exc)
     if not should_run_schedulers():
         try:
             from app.database import AsyncSessionLocal
@@ -457,6 +507,12 @@ async def _startup() -> None:
         )
     asyncio.create_task(_background_startup_backfill())
     asyncio.create_task(_background_address_backfill())
+    try:
+        from app.overspeed_evidence import resume_pending_overspeed_evidence
+
+        await resume_pending_overspeed_evidence()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("恢复中断的超速抓拍失败: %s", exc)
     # 不再启动时删除「无图片/视频证据」的 JT808 报警：证据常晚于报警到达，删掉会导致
     # 安全监控/安全管理只剩 OBD 等无需证据的来源。保留无车辆关联与未知类型清理。
     await cleanup_jt808_violations_without_vehicle()
@@ -528,6 +584,15 @@ async def _startup() -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("组织 808 同步调度未启用: %s", exc)
     try:
+        from app.disk_cleanup_scheduler import disk_cleanup_flag, disk_cleanup_scheduler
+
+        if disk_cleanup_flag.get_desired(default=True):
+            disk_cleanup_scheduler.start()
+        else:
+            logger.info("系统盘自动清理未启动（运维页已停止）")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("系统盘自动清理未启用: %s", exc)
+    try:
         from app.ai_assess_control import get_desired
 
         want = get_desired(default=settings.violation_ai_assess_auto_enabled)
@@ -594,6 +659,12 @@ async def _shutdown() -> None:
         pass
     try:
         await org_jt808_sync_scheduler.stop()
+    except Exception:
+        pass
+    try:
+        from app.disk_cleanup_scheduler import disk_cleanup_scheduler
+
+        await disk_cleanup_scheduler.stop(persist=False)
     except Exception:
         pass
     try:

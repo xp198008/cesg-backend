@@ -18,14 +18,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import AsyncSessionLocal
-from app.alarm_type_gate import evaluate_alarm_type_ingest, log_alarm_type_gate
+from app.alarm_type_gate import (
+    aggregate_alarm_type_display_name,
+    evaluate_alarm_type_ingest,
+    log_alarm_type_gate,
+)
 from app.jt808_openapi_client import Jt808OpenApiError, jt808_openapi_client
 from app.jt808_openapi_credentials import service_openapi_username
 from app.jt808_violation_sync import lookup_company_name, notify_violation_created
 from app.alarm_blocked import clear_alarm_blocked, upsert_alarm_blocked
 from app.models import Jt808AlarmSyncState, Vehicle, VehicleDevice, VehicleLocation, VehicleViolation, ViolationTicket
 from app.plate_util import norm_plate
-from app.violation_filters import is_tamper_alarm_name, is_unknown_violation_type_name
+from app.violation_address_fill import ensure_violation_address
+from app.obd_photo_road import obstruction_picture_is_clear
+from app.violation_filters import (
+    is_camera_obstruction_alarm_name,
+    is_tamper_alarm_name,
+    is_unknown_violation_type_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +70,7 @@ _DSM_ALARM_NAMES = {
     16: "自动抓拍事件",
     17: "驾驶员变更事件",
     18: "驾驶员身份识别事件",
+    10: "遮挡摄像头失效报警",
     21: "遮挡摄像头失效报警",
     22: "喝水报警",
 }
@@ -255,21 +266,29 @@ def _external_alarm_id(source: str, item: dict[str, Any]) -> str:
     return f"jt808:{source}:{digest}"
 
 
-def _resolve_base_alarm_name(source: str, item: dict[str, Any]) -> str:
-    direct = str(item.get("name") or "").strip()
+def _mapped_base_alarm_name(source: str, item: dict[str, Any]) -> str | None:
     code = _as_int(item.get("bjlx") if item.get("bjlx") is not None else item.get("bjid"))
-    if direct:
-        return _strip_alarm_level_suffix(direct) or direct
     if source == _SOURCE_ADAS:
-        base = (
+        return (
             _ADAS_ALARM_NAMES.get(code or -1)
             or _DSM_ALARM_NAMES.get(code or -1)
             or _BSD_ALARM_NAMES.get(code or -1)
         )
-    else:
-        base = _DSM_ALARM_NAMES.get(code or -1)
-    if base:
-        return base
+    return _DSM_ALARM_NAMES.get(code or -1)
+
+
+def _resolve_base_alarm_name(source: str, item: dict[str, Any]) -> str:
+    """808 占位名「未知报警类型」时改走 bjlx 映射，避免遮挡等自定义码进不了平台。"""
+    direct = str(item.get("name") or "").strip()
+    mapped = _mapped_base_alarm_name(source, item)
+    code = _as_int(item.get("bjlx") if item.get("bjlx") is not None else item.get("bjid"))
+    placeholder = (not direct) or is_unknown_violation_type_name(direct) or direct.startswith("主动安全报警")
+    if mapped and placeholder:
+        return mapped
+    if direct and not placeholder:
+        return _strip_alarm_level_suffix(direct) or direct
+    if mapped:
+        return mapped
     prefix = "主动安全报警"
     return f"{prefix}{code}" if code is not None else prefix
 
@@ -286,9 +305,6 @@ def _alarm_type_name(source: str, item: dict[str, Any]) -> str:
 
 
 def _is_unknown_alarm_item(source: str, item: dict[str, Any]) -> bool:
-    raw_name = str(item.get("name") or "").strip()
-    if is_unknown_violation_type_name(raw_name):
-        return True
     type_name = _alarm_type_name(source, item)
     if is_unknown_violation_type_name(type_name):
         return True
@@ -507,6 +523,40 @@ async def _vehicle_by_plate(db: AsyncSession, raw_plate: Any) -> Vehicle | None:
     return await db.scalar(select(Vehicle).where(func.upper(Vehicle.plate_no) == plate.upper()).limit(1))
 
 
+def _enabled_channel_numbers(raw: Any) -> set[int] | None:
+    """车辆勾选的摄像头通道。没有明细时返回 None，不拿通道数去猜。"""
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    nums: set[int] = set()
+    for item in raw:
+        text = str(item or "").strip().upper()
+        num = text[2:] if text.startswith("CH") else text
+        if num.isdigit():
+            n = int(num)
+            if 1 <= n <= 32:
+                nums.add(n)
+    return nums
+
+
+async def _obstruction_on_disabled_channel(
+    db: AsyncSession,
+    vehicle: Vehicle | None,
+    type_name: str,
+) -> bool:
+    """遮挡摄像头是终端看 1 号摄像头报的。平台没启用 1 号时，空镜头不算遮挡。"""
+    if vehicle is None or not is_camera_obstruction_alarm_name(type_name):
+        return False
+    device = await db.scalar(
+        select(VehicleDevice)
+        .where(VehicleDevice.vehicle_id == vehicle.id, VehicleDevice.is_main.is_(True))
+        .limit(1)
+    )
+    enabled = _enabled_channel_numbers(device.channels if device is not None else None)
+    if not enabled:
+        return False
+    return 1 not in enabled
+
+
 async def _resolve_vehicle_for_alarm(
     db: AsyncSession,
     terminal_id: str,
@@ -645,6 +695,8 @@ async def describe_alarm_block(
     }
     if vehicle is None:
         return {**payload, "reason_code": "no_vehicle"}
+    if await _obstruction_on_disabled_channel(db, vehicle, type_name):
+        return {**payload, "reason_code": "channel_disabled"}
     if _is_unknown_alarm_item(source, item):
         return {**payload, "reason_code": "unknown_type"}
     gate = await evaluate_alarm_type_ingest(
@@ -736,6 +788,7 @@ async def _sync_alarm_source(
     terminals: set[str] = set()
     car_id_cache: dict[str, dict[str, str]] = {}
     company_name_cache: dict[int, str | None] = {}
+    ingested_keys: set[tuple[int, str]] = set()
     try:
         for item in items:
             if not isinstance(item, dict):
@@ -802,7 +855,60 @@ async def _sync_alarm_source(
             lng = _as_float(item.get("lng"))
             address = str(item.get("address") or "").strip()
             company_name = await lookup_company_name(db, vehicle.company_id, company_name_cache)
+            batch_key = (int(vehicle.id), aggregate_alarm_type_display_name(type_name) or type_name)
+            skip_reason = None
+            if batch_key in ingested_keys:
+                skip_reason = "interval"
+            elif not gate.get("allow"):
+                skip_reason = str(gate.get("reason") or "filtered")
+            if skip_reason:
+                img_n, vid_n, file_n = _media_counts(media, item.get("files"))
+                code = {"interval": "interval", "disabled": "type_disabled", "missing": "type_missing"}.get(
+                    skip_reason, "type_missing"
+                )
+                await upsert_alarm_blocked(
+                    db,
+                    external_alarm_id=ext_id,
+                    reason_code=code,
+                    plate_no=vehicle.plate_no,
+                    terminal_id=terminal_id,
+                    vehicle_id=vehicle.id,
+                    company_name=company_name,
+                    violation_type_name=type_name,
+                    alarm_time=alarm_time,
+                    source=source,
+                    image_count=img_n,
+                    video_count=vid_n,
+                    file_count=file_n,
+                    speed=_alarm_packet_speed_kmh(item),
+                    visible_on_platform=False,
+                )
+                if skip_reason == "interval":
+                    result.skipped_interval += 1
+                else:
+                    result.skipped_filtered += 1
+                log_alarm_type_gate(
+                    source=source,
+                    external_id=ext_id,
+                    alarm_type_name=type_name,
+                    reason=skip_reason,
+                    plate=vehicle.plate_no or plate,
+                    interval_minutes=getattr(gate.get("alarm_type"), "min_interval_minutes", None),
+                )
+                continue
             auto_false = _phone_call_stopped_false_alarm(type_name, item)
+            obstruction_clear = None
+            if is_camera_obstruction_alarm_name(type_name):
+                obstruction_clear = await obstruction_picture_is_clear(media)
+            false_alarm = auto_false is not None or obstruction_clear is True
+            false_remark = None
+            false_handler = None
+            if auto_false is not None:
+                false_remark = auto_false[1]
+                false_handler = _PHONE_CALL_STOPPED_HANDLER
+            elif obstruction_clear is True:
+                false_remark = "证据画面能看清驾驶员或车外景物，不是镜头遮挡，系统自动判定为误报"
+                false_handler = "系统自动判定"
             row = VehicleViolation(
                 biz_no=_stable_biz_no(source, ext_id, alarm_time),
                 external_alarm_id=ext_id,
@@ -822,14 +928,18 @@ async def _sync_alarm_source(
                 transparent_type=_as_int(item.get("bjid")),
                 raw_preview=json.dumps(item, ensure_ascii=False)[:4000],
                 ttx_evidence_refs=json.dumps(media, ensure_ascii=False),
-                status="误报" if auto_false else "待处理",
-                pre_audit_kind="false_alarm" if auto_false else None,
-                handler_name=_PHONE_CALL_STOPPED_HANDLER if auto_false else None,
-                handler_remark=auto_false[1] if auto_false else None,
-                handled_at=_now() if auto_false else None,
+                status="误报" if false_alarm else "待处理",
+                pre_audit_kind="false_alarm" if false_alarm else None,
+                handler_name=false_handler,
+                handler_remark=false_remark,
+                handled_at=_now() if false_alarm else None,
             )
             db.add(row)
             await db.flush()
+            try:
+                await ensure_violation_address(db, row)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("主动安全地址补全失败 ext_id=%s: %s", ext_id, exc)
             if auto_false:
                 img_n, vid_n, file_n = _media_counts(media, item.get("files"))
                 await upsert_alarm_blocked(
@@ -860,9 +970,11 @@ async def _sync_alarm_source(
             else:
                 await clear_alarm_blocked(db, ext_id)
             await notify_violation_created(db, row)
+            ingested_keys.add(batch_key)
             result.inserted += 1
             if terminal_id:
                 terminals.add(terminal_id)
+            await db.commit()
     except Exception as exc:  # noqa: BLE001
         result.error = str(exc)
         logger.warning("JT808 %s 主动安全同步失败: %s", source, exc)

@@ -1,16 +1,28 @@
 """实时监控地图轨迹纠偏（高德 GraspRoad）。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.amap_grasp_road import GraspTrailPoint, grasp_road_with_keys
+from app.amap_regeo import resolve_address_wgs84
 from app.database import get_db
 from app.geo_utils import wgs84_to_gcj02
 from app.timeutil import china_now_naive
 
 router = APIRouter(prefix="/api", tags=["map-grasp"])
+
+
+@router.get("/map/regeo")
+async def map_regeo(
+    lat: float = Query(..., description="WGS84 纬度"),
+    lng: float = Query(..., description="WGS84 经度"),
+    db: AsyncSession = Depends(get_db),
+):
+    """报表/轨迹占位坐标转中文地址。"""
+    address = await resolve_address_wgs84(db, lat, lng)
+    return {"ok": True, "address": address or "", "lat": lat, "lng": lng}
 
 
 class MapGraspRoadSnapIn(BaseModel):

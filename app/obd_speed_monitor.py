@@ -9,7 +9,8 @@
 3. 设备号 → CESG 车辆（复用 JT808 同步的设备号变体匹配）
 4. 车辆坐标：与实时监控页同源——JT808 OpenAPI 1201 定位接口（WGS84），
    失败时兜底 vehicle_location 快照
-4b. WGS84→GCJ02 后调用高德轨迹纠偏 API，将漂移点吸附到道路再判定
+4b. WGS84→GCJ02 后调用高德轨迹纠偏 API，将漂移点吸附到道路再判定。
+    若车旁近距离内有两条以上限速，按较高的那条判断，不超过就不报
 5. 规则匹配：车辆 → 规则类别(assigned_vehicle_ids) → 私有规则(category_ids)，
    坐标转 GCJ02 后做几何命中（围栏=点在形内；限速折线=点距折线 <= 缓冲带）
 5b. 按车辆坐标查询实况天气，套用类别 weather_speed_limits 调整生效限速
@@ -17,8 +18,9 @@
    未配置或历史数据默认 5 级；同级多条命中时随机取一条
 7. 超过生效限速后先做防抖：在配置的秒数内连续重读 OBD 车速，
    任一采样未超速则放弃、下次超速重新计时；连续达到该时长才开会话。
-   会话结束或满 15 分钟拆段，且持续时长达到防抖秒数时，
-   **同时** 写本地 OBD超速 + 后台 1303（1:1）
+   会话结束或满 15 分钟拆段，且持续时长达到防抖秒数时写本地 OBD超速。
+   抓拍图保存后，用触发时的 OBD 速度核对限速并推 1303。图片上的速度也改成这个 OBD 值。
+   未超限、识别失败、图片看不清或没有读出车速，都删除这条记录。
 """
 from __future__ import annotations
 
@@ -26,6 +28,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -49,7 +52,7 @@ from app.alarm_type_gate import (
 from app.amap_grasp_road import GraspTrailPoint, grasp_road_with_keys
 from app.config import settings
 from app.database import AsyncSessionLocal
-from app.geo_utils import geometry_hit, wgs84_to_gcj02
+from app.geo_utils import geometry_distance_m, geometry_hit, snap_gcj_to_road_geometry, wgs84_to_gcj02
 from app.header_weather import _fetch_weather_by_coords
 from app.jt808_alarm_sync import _vehicle_by_terminal
 from app.jt808_vehicle import _terminal_variants
@@ -57,6 +60,7 @@ from app.jt808_car_alarm_1303 import (
     OverspeedSession,
     OverspeedTick,
     advance_overspeed_sessions,
+    build_session_alarm_payload,
     list_open_overspeed_sessions,
     open_session_count,
     schedule_flush_1303,
@@ -66,6 +70,7 @@ from app.jt808_car_alarm_1303 import (
 from app.jt808_openapi_client import Jt808OpenApiError, jt808_openapi_client
 from app.map_rule_weather import WEATHER_TYPE_OPTIONS, effective_limit_kmh, weather_text_to_type_code
 from app.jt808_violation_sync import lookup_company_name, notify_violation_created
+from app.overspeed_evidence import schedule_overspeed_evidence
 from app.models import (
     AlarmTypeDict,
     MapRuleCategory,
@@ -79,6 +84,7 @@ from app.models import (
 from app.scheduler_lock import should_run_schedulers
 from app.shared_scheduler_flag import obd_speed_flag
 from app.timeutil import china_now_naive
+from app.violation_address_fill import ensure_violation_address
 from app.violation_risk import derive_risk_level
 
 logger = logging.getLogger(__name__)
@@ -118,6 +124,18 @@ def set_overspeed_debounce_seconds(seconds: int) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(str(value), encoding="utf-8")
     return value
+
+
+def speed_exceeds_posted_limit(speed: float, limit: float) -> bool:
+    """超出设定限速 1km/h 以上才算超速。刚好到限速、或只超不到 1km/h，不算。"""
+    try:
+        speed_f = float(speed)
+        limit_f = float(limit)
+    except (TypeError, ValueError):
+        return False
+    if limit_f <= 0 or speed_f != speed_f:
+        return False
+    return speed_f > limit_f + float(settings.obd_overspeed_margin_kmh)
 
 
 def abnormal_obd_speed_limit_kmh() -> float:
@@ -161,6 +179,63 @@ def _session_has_abnormal_speed(session: Any) -> bool:
     return is_abnormal_obd_speed(_session_peak_speed(session))
 
 
+def _track_meters(lat1: Any, lng1: Any, lat2: Any, lng2: Any) -> float | None:
+    try:
+        a1, o1, a2, o2 = float(lat1), float(lng1), float(lat2), float(lng2)
+    except (TypeError, ValueError):
+        return None
+    if min(abs(a1), abs(o1), abs(a2), abs(o2)) < 0.5:
+        return None
+    radius = 6_371_000.0
+    p1, p2 = math.radians(a1), math.radians(a2)
+    dp = math.radians(a2 - a1)
+    dl = math.radians(o2 - o1)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * radius * math.asin(min(1.0, math.sqrt(h)))
+
+
+def obd_speed_disagrees_with_track(
+    *,
+    speed: float,
+    duration_sec: int,
+    start_lat: Any,
+    start_lng: Any,
+    end_lat: Any,
+    end_lng: Any,
+) -> tuple[bool, float | None, float | None]:
+    """OBD 报得很快，但起止定位几乎没动。返回 (不符, 位移米, 按位移推算的时速)。
+
+    时长不够或坐标缺失时不判断。照片是超速结束后才抓的，不能用「图里车停着」推翻当时的车速。
+    """
+    if speed < 40 or duration_sec < 30:
+        return False, None, None
+    meters = _track_meters(start_lat, start_lng, end_lat, end_lng)
+    if meters is None:
+        return False, None, None
+    implied = meters / duration_sec * 3.6
+    # 位移时速不到 OBD 的四分之一，并且本身不到 20：车没有按这个时速在走。
+    disagrees = implied < 20 and implied < speed * 0.25
+    return disagrees, meters, implied
+
+
+def _track_mismatch_remark(speed: float, meters: float, implied: float) -> str:
+    return (
+        f"OBD 时速 {_speed_text(speed)} km/h，但这 {int(meters)} 米位移只相当于约 "
+        f"{_speed_text(implied)} km/h，与车速不符，系统自动判定为误报"
+    )
+
+
+def _session_track_mismatch(session: Any) -> tuple[bool, float | None, float | None]:
+    return obd_speed_disagrees_with_track(
+        speed=_session_peak_speed(session),
+        duration_sec=int(session.duration_sec() or 0),
+        start_lat=getattr(session, "start_lat", None),
+        start_lng=getattr(session, "start_lng", None),
+        end_lat=getattr(session, "end_lat", None),
+        end_lng=getattr(session, "end_lng", None),
+    )
+
+
 def _preview_speed_values(raw: str | None) -> list[float]:
     if not raw:
         return []
@@ -189,11 +264,11 @@ def _preview_speed_values(raw: str | None) -> list[float]:
     return out
 
 
-def _mark_abnormal_speed_false_alarm(row: VehicleViolation, speed: float) -> None:
+def _mark_system_false_alarm(row: VehicleViolation, remark: str) -> None:
     row.status = "误报"
     row.pre_audit_kind = "false_alarm"
     row.handler_name = _ABNORMAL_SPEED_HANDLER
-    row.handler_remark = _abnormal_speed_remark(speed)
+    row.handler_remark = remark
     row.handled_at = china_now_naive()
     try:
         from app.violation_alert_cache import discard_violation_alerts
@@ -209,7 +284,7 @@ async def backfill_abnormal_obd_speed_false_alarms(
     limit: int = 400,
     before_id: int | None = None,
 ) -> tuple[int, int | None, int]:
-    """把待处理且 OBD 时速 > 120 的记录按误报落库。"""
+    """把待处理里时速超过上限，或定位位移和 OBD 车速对不上的记录按误报落库。"""
     stmt = select(VehicleViolation).where(
         VehicleViolation.status == "待处理",
         VehicleViolation.source == SOURCE_OBD_SPEED,
@@ -227,10 +302,31 @@ async def backfill_abnormal_obd_speed_false_alarms(
         if not speeds:
             continue
         peak = max(speeds)
-        if not is_abnormal_obd_speed(peak):
+        if is_abnormal_obd_speed(peak):
+            _mark_system_false_alarm(row, _abnormal_speed_remark(peak))
+            n += 1
             continue
-        _mark_abnormal_speed_false_alarm(row, peak)
-        n += 1
+        try:
+            preview = json.loads(row.raw_preview or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            preview = {}
+        if not isinstance(preview, dict):
+            continue
+        try:
+            duration = int(preview.get("duration_sec") or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        disagrees, meters, implied = obd_speed_disagrees_with_track(
+            speed=peak,
+            duration_sec=duration,
+            start_lat=row.lat,
+            start_lng=row.lng,
+            end_lat=preview.get("end_lat"),
+            end_lng=preview.get("end_lng"),
+        )
+        if disagrees and meters is not None and implied is not None:
+            _mark_system_false_alarm(row, _track_mismatch_remark(peak, meters, implied))
+            n += 1
     if n:
         await db.flush()
         logger.info("回填 OBD 时速异常 → 误报：本批 %s 条", n)
@@ -649,6 +745,94 @@ def rule_priority_rank(h: RuleHit) -> int:
     return rule_user_priority(h)
 
 
+def snap_point_to_road_rules(
+    candidates: list[RuleHit],
+    lng_gcj: float,
+    lat_gcj: float,
+    max_m: float,
+) -> tuple[float, float, str, float] | None:
+    """收到最近的客户绘制路段上。返回 (lng, lat, 规则名, 原距离米)。"""
+    best_key: tuple[float, int, int] | None = None
+    best: tuple[float, float, str, float] | None = None
+    for hit in candidates:
+        shape = (hit.rule.draw_shape_type or "").strip().lower()
+        geom = hit.rule.geometry_json if isinstance(hit.rule.geometry_json, dict) else None
+        if geom is None:
+            continue
+        snapped = snap_gcj_to_road_geometry(lng_gcj, lat_gcj, shape, geom, max_m)
+        if snapped is None:
+            continue
+        key = (float(snapped[2]), rule_user_priority(hit), int(hit.rule.id or 0))
+        if best_key is None or key < best_key:
+            best_key = key
+            best = (snapped[0], snapped[1], (hit.rule.rule_name or "").strip(), float(snapped[2]))
+    return best
+
+
+async def snap_display_for_vehicle(
+    db: AsyncSession,
+    vehicle_id: int,
+    lng_wgs: float,
+    lat_wgs: float,
+) -> dict[str, Any] | None:
+    """详情地图：GPS 在已分配路段附近时，返回路段上的 GCJ02 坐标，不再走高德纠偏。"""
+    candidates = await _load_candidates_for_vehicle(db, int(vehicle_id))
+    if not candidates:
+        return None
+    lng_gcj, lat_gcj = wgs84_to_gcj02(float(lng_wgs), float(lat_wgs))
+    snapped = snap_point_to_road_rules(
+        candidates,
+        lng_gcj,
+        lat_gcj,
+        float(settings.obd_rule_snap_m),
+    )
+    if snapped is None:
+        return None
+    return {
+        "map_lng": snapped[0],
+        "map_lat": snapped[1],
+        "map_snap": "rule",
+        "map_rule_name": snapped[2],
+        "map_snap_m": round(snapped[3], 1),
+    }
+
+
+def nearby_limit_hits(
+    candidates: list[RuleHit],
+    lng_gcj: float,
+    lat_gcj: float,
+    weather_code: str,
+    near_m: float,
+) -> list[RuleHit]:
+    """车旁 near_m 米内、限速大于 0 的规则。含点已经落在里面的规则。"""
+    found: list[RuleHit] = []
+    for hit in candidates:
+        geom = hit.rule.geometry_json if isinstance(hit.rule.geometry_json, dict) else None
+        if geom is None:
+            continue
+        dist = geometry_distance_m(
+            lng_gcj,
+            lat_gcj,
+            hit.rule.draw_shape_type,
+            geom,
+            max_m=near_m,
+        )
+        if dist is None:
+            continue
+        limit = hit.limit_at_weather(weather_code)
+        if limit <= 0:
+            continue
+        found.append(
+            RuleHit(
+                rule=hit.rule,
+                category=hit.category,
+                limit_kmh=limit,
+                weather_rule_row=hit.weather_rule_row,
+            )
+        )
+    return found
+
+
 def arbitrate(hits: list[RuleHit], *, stable: bool = False) -> RuleHit | None:
     """重叠命中时挑一条生效规则：
 
@@ -911,14 +1095,14 @@ async def _ensure_obd_alarm_type(db: AsyncSession) -> AlarmTypeDict:
         description="OBD 时速监测超速（限速路段/区域）",
         alarm_level="高级",
         safety_level="高",
-        min_interval_minutes=15,
+        min_interval_minutes=30,
         status="启用",
         data_source="obd_speed",
         ttx_atp_code=None,
     )
     db.add(row)
     await db.flush()
-    logger.info("已自动补齐报警类型: %s interval=%s", OBD_VIOLATION_TYPE_NAME, 15)
+    logger.info("已自动补齐报警类型: %s interval=%s", OBD_VIOLATION_TYPE_NAME, 30)
     return row
 
 
@@ -1166,6 +1350,13 @@ async def _load_rule_index(db: AsyncSession) -> dict[int, list[RuleHit]]:
 
 async def run_obd_speed_check_once() -> ObdSyncResult:
     """完整执行一轮：读 Redis → 关联车辆 → 取坐标 → 规则判定 → 违章入库。"""
+    try:
+        from app.obd_photo_speed_gate import release_stale_photo_speed_gates, retry_deferred_1303
+
+        await release_stale_photo_speed_gates()
+        await retry_deferred_1303()
+    except Exception:
+        logger.exception("OBD 图片车速核验超时释放失败")
     result = ObdSyncResult()
     redis = _new_redis()
     try:
@@ -1264,44 +1455,61 @@ async def run_obd_speed_check_once() -> ObdSyncResult:
             # 地址空着留给库外回填，避免开着写事务打高德
 
             lng_gcj, lat_gcj = wgs84_to_gcj02(lng_lat[0], lng_lat[1])
-            grasp_applied = False
-            direction = _direction_from_item(pos_item)
-            pos_at = _pos_time_from_item(pos_item, reading.report_at, now)
-            grasp_trail = _append_device_trail(
-                reading.device_no,
-                _TrailPoint(lng_gcj, lat_gcj, reading.speed_kmh, direction, pos_at),
-            )
-            grasp_result = await grasp_road_with_keys(db, grasp_trail)
-            if grasp_result.lng is not None and grasp_result.lat is not None:
-                lng_gcj, lat_gcj = float(grasp_result.lng), float(grasp_result.lat)
-                grasp_applied = True
-                result.grasp_road_corrected += 1
-            else:
-                result.grasp_road_fallback += 1
             weather_code = await _weather_code_at(lng_lat[1], lng_lat[0])
-            buffer_m = float(settings.obd_polyline_buffer_m)
-            hits: list[RuleHit] = []
-            for h in candidates:
-                if not geometry_hit(lng_gcj, lat_gcj, h.rule.draw_shape_type, h.rule.geometry_json, buffer_m):
+            # 用纠偏前的坐标看附近限速。纠偏会把点吸到小路，两条路的距离就被拉大。
+            near_hits = nearby_limit_hits(
+                candidates,
+                lng_gcj,
+                lat_gcj,
+                weather_code,
+                float(settings.obd_rule_snap_m),
+            )
+            near_limits = {int(h.limit_kmh) for h in near_hits}
+            ambiguous = len(near_hits) >= 2 and len(near_limits) >= 2
+            winner: RuleHit | None = None
+            if ambiguous:
+                top_limit = max(near_limits)
+                result.checked += 1
+                # 两条限速挨得很近，GPS 可能判错。车速不超过较高的那条就不报。
+                if not speed_exceeds_posted_limit(reading.speed_kmh, top_limit):
                     continue
-                limit = h.limit_at_weather(weather_code)
-                if limit <= 0:
-                    continue
-                hits.append(
-                    RuleHit(
-                        rule=h.rule,
-                        category=h.category,
-                        limit_kmh=limit,
-                        weather_rule_row=h.weather_rule_row,
-                    )
+                winner = arbitrate([h for h in near_hits if int(h.limit_kmh) == top_limit])
+            else:
+                direction = _direction_from_item(pos_item)
+                pos_at = _pos_time_from_item(pos_item, reading.report_at, now)
+                grasp_trail = _append_device_trail(
+                    reading.device_no,
+                    _TrailPoint(lng_gcj, lat_gcj, reading.speed_kmh, direction, pos_at),
                 )
-            result.checked += 1
-            winner = arbitrate(hits)
+                grasp_result = await grasp_road_with_keys(db, grasp_trail)
+                if grasp_result.lng is not None and grasp_result.lat is not None:
+                    lng_gcj, lat_gcj = float(grasp_result.lng), float(grasp_result.lat)
+                    result.grasp_road_corrected += 1
+                else:
+                    result.grasp_road_fallback += 1
+                buffer_m = float(settings.obd_polyline_buffer_m)
+                hits: list[RuleHit] = []
+                for h in candidates:
+                    if not geometry_hit(lng_gcj, lat_gcj, h.rule.draw_shape_type, h.rule.geometry_json, buffer_m):
+                        continue
+                    limit = h.limit_at_weather(weather_code)
+                    if limit <= 0:
+                        continue
+                    hits.append(
+                        RuleHit(
+                            rule=h.rule,
+                            category=h.category,
+                            limit_kmh=limit,
+                            weather_rule_row=h.weather_rule_row,
+                        )
+                    )
+                result.checked += 1
+                winner = arbitrate(hits)
             if winner is None:
                 continue
 
             # 未超速但达到预警百分比：提前下发预警（不写违章）
-            if reading.speed_kmh <= float(winner.limit_kmh):
+            if not speed_exceeds_posted_limit(reading.speed_kmh, winner.limit_kmh):
                 if schedule_speed_warn(
                     vehicle_id=int(vehicle.id),
                     device_id=reading.device_no,
@@ -1405,7 +1613,7 @@ def _speed_still_over_limit(speed: float | None, limit_kmh: float) -> bool:
         return False
     if is_abnormal_obd_speed(speed):
         return False
-    return speed > limit_kmh
+    return speed_exceeds_posted_limit(speed, limit_kmh)
 
 
 async def _confirm_overspeed_hold(device_no: str, limit_kmh: float, seconds: int) -> bool:
@@ -1460,13 +1668,15 @@ async def _apply_debounce_hold(result: ObdSyncResult, ticks: dict[int, Overspeed
 
 
 async def _persist_session_pair(session: OverspeedSession, *, reason: str) -> dict[str, bool]:
-    """会话落库：本地 OBD超速 + 后台 1303（同 external_id，1:1）。
+    """会话落库：本地 OBD超速；1303 等第一张图车速核验后再推。
 
     遵守基础报警类型：停用/缺失/最小间隔内 → 本地与 1303 都不写。
-    本地已存在则只补推 1303。
+    正常超速先记为核验中，列表不展示。只有图片车速超过限速才改当前车速并推 1303。
+    未超限或识别不到车速则删掉。异常时速误报仍立即通知，不推 1303。
     """
     out = {"local": False, "alarm_1303": False}
     ext_id = session.external_alarm_id()
+    defer_1303 = False
     async with AsyncSessionLocal() as db:
         # 与改会话前一致：同车同类型必须满足报警类型最小间隔（如 15 分钟）
         gate = await evaluate_alarm_type_ingest(
@@ -1499,8 +1709,52 @@ async def _persist_session_pair(session: OverspeedSession, *, reason: str) -> di
                 or derive_risk_level(OBD_VIOLATION_TYPE_NAME)
             )
             company_name = await lookup_company_name(db, session.company_id)
-            auto_false = _session_has_abnormal_speed(session)
             peak_speed = _session_peak_speed(session)
+            speed_false = _session_has_abnormal_speed(session)
+            track_false, track_meters, track_speed = (False, None, None)
+            if not speed_false:
+                track_false, track_meters, track_speed = _session_track_mismatch(session)
+            auto_false = speed_false or track_false
+            false_remark = None
+            if speed_false:
+                false_remark = _abnormal_speed_remark(peak_speed)
+            elif track_false and track_meters is not None and track_speed is not None:
+                false_remark = _track_mismatch_remark(peak_speed, track_meters, track_speed)
+            preview_payload = {
+                "session_reason": reason,
+                "limit_kmh": session.limit_kmh,
+                "obd_speed_kmh": session.start_speed,
+                "start_speed_kmh": session.start_speed,
+                "end_speed_kmh": session.end_speed,
+                "peak_speed_kmh": session.peak_speed,
+                "duration_sec": session.duration_sec(),
+                "bjlc_km": session.bjlc_km(),
+                "start_mileage_km": session.start_mileage,
+                "end_mileage_km": session.end_mileage,
+                "mileage_km": session.start_mileage,
+                "end_lat": session.end_lat,
+                "end_lng": session.end_lng,
+                "end_at": session.end_at.isoformat(sep=" ", timespec="seconds"),
+                "rule_id": session.rule_id,
+                "rule_name": session.rule_name,
+                "kind": session.kind,
+                "tick_count": session.tick_count,
+                "track_meters": None if track_meters is None else round(track_meters, 1),
+                "track_speed_kmh": None if track_speed is None else round(track_speed, 1),
+                "weather": session.weather,
+                # 处理页 OBD 详情：优先读入库时的 obd_snapshot
+                "obd_type": session.obd_type or "yc",
+                "obd_snapshot": session.obd_snapshot or {
+                    "speed": session.start_speed,
+                    "carno": session.plate_no,
+                    "ts": session.start_at.strftime("%Y%m%d%H%M%S"),
+                },
+            }
+            if not auto_false:
+                # 等第一张图识别车速后再通知、再推 1303；列表在核验完成前不展示
+                preview_payload["photo_speed_gate"] = "pending"
+                preview_payload["pending_1303"] = build_session_alarm_payload(session)
+                defer_1303 = True
             row = VehicleViolation(
                 biz_no=_stable_biz_no(ext_id, session.start_at),
                 external_alarm_id=ext_id,
@@ -1520,60 +1774,62 @@ async def _persist_session_pair(session: OverspeedSession, *, reason: str) -> di
                 weather=(session.weather or "")[:32] or None,
                 private_rule_name=(session.rule_name or "").strip()[:200] or None,
                 rule_category_name=None,
-                raw_preview=json.dumps(
-                    {
-                        "session_reason": reason,
-                        "limit_kmh": session.limit_kmh,
-                        "obd_speed_kmh": session.start_speed,
-                        "start_speed_kmh": session.start_speed,
-                        "end_speed_kmh": session.end_speed,
-                        "peak_speed_kmh": session.peak_speed,
-                        "duration_sec": session.duration_sec(),
-                        "bjlc_km": session.bjlc_km(),
-                        "start_mileage_km": session.start_mileage,
-                        "end_mileage_km": session.end_mileage,
-                        "mileage_km": session.start_mileage,
-                        "end_lat": session.end_lat,
-                        "end_lng": session.end_lng,
-                        "end_at": session.end_at.isoformat(sep=" ", timespec="seconds"),
-                        "rule_id": session.rule_id,
-                        "rule_name": session.rule_name,
-                        "kind": session.kind,
-                        "tick_count": session.tick_count,
-                        "weather": session.weather,
-                        # 处理页 OBD 详情：优先读入库时的 obd_snapshot
-                        "obd_type": session.obd_type or "yc",
-                        "obd_snapshot": session.obd_snapshot or {
-                            "speed": session.start_speed,
-                            "carno": session.plate_no,
-                            "ts": session.start_at.strftime("%Y%m%d%H%M%S"),
-                        },
-                    },
-                    ensure_ascii=False,
-                ),
+                raw_preview=json.dumps(preview_payload, ensure_ascii=False),
                 status="误报" if auto_false else "待处理",
                 pre_audit_kind="false_alarm" if auto_false else None,
                 handler_name=_ABNORMAL_SPEED_HANDLER if auto_false else None,
-                handler_remark=_abnormal_speed_remark(peak_speed) if auto_false else None,
+                handler_remark=false_remark if auto_false else None,
                 handled_at=china_now_naive() if auto_false else None,
             )
             db.add(row)
             await db.flush()
+            try:
+                await ensure_violation_address(db, row)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("OBD超速地址补全失败 ext_id=%s: %s", ext_id, exc)
             if auto_false:
                 logger.info(
-                    "OBD 时速异常自动误报: plate=%s peak=%s limit=%s ext_id=%s",
+                    "OBD 超速自动误报: plate=%s peak=%s track_m=%s track_kmh=%s reason=%s ext_id=%s",
                     session.plate_no,
                     peak_speed,
-                    abnormal_obd_speed_limit_kmh(),
+                    track_meters,
+                    track_speed,
+                    "speed" if speed_false else "track",
                     ext_id,
                 )
-            await notify_violation_created(db, row)
+                await notify_violation_created(db, row)
             await db.commit()
             out["local"] = True
+            if not auto_false:
+                schedule_overspeed_evidence(
+                    violation_id=int(row.id),
+                    terminal_id=(session.device_id or "")[:32],
+                    plate_no=(session.plate_no or "")[:16],
+                    external_alarm_id=ext_id,
+                )
         else:
+            existing = await db.scalar(
+                select(VehicleViolation.raw_preview).where(VehicleViolation.external_alarm_id == ext_id).limit(1)
+            )
+            try:
+                existing_preview = json.loads(existing) if existing else {}
+            except json.JSONDecodeError:
+                existing_preview = {}
+            if not isinstance(existing_preview, dict):
+                existing_preview = {}
+            if (
+                existing_preview.get("photo_speed_gate") == "pending"
+                or existing_preview.get("pending_1303")
+                or existing_preview.get("photo_speed_1303")
+            ):
+                defer_1303 = True
             await db.rollback()
 
-    if not _session_has_abnormal_speed(session) and schedule_flush_1303(session, reason=reason):
+    if (
+        not defer_1303
+        and not _session_has_abnormal_speed(session)
+        and schedule_flush_1303(session, reason=reason)
+    ):
         out["alarm_1303"] = True
     return out
 

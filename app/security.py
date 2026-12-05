@@ -24,6 +24,8 @@ _PAGING_LIMITS = {
 
 _DEFAULT_CORS_ORIGINS = (
     "https://cs.v2xcloud.com",
+    "https://10.1.7.1",
+    "http://10.1.7.1",
     "https://113.207.68.96",
     "http://localhost:5173",
     "http://127.0.0.1:5173",

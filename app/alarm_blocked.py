@@ -17,6 +17,7 @@ REASON_LABELS = {
     "type_missing": "报警类型不在字典，未进入平台",
     "type_disabled": "报警类型已停用，未进入平台",
     "interval": "同车同类型间隔未到，未进入平台",
+    "channel_disabled": "未启用 1 号摄像头，遮挡报警不进入平台",
     "auto_false_stopped": "停车接打电话，已入库为误报（待处理看不到）",
     "insufficient_evidence": "证据不足（未满3图+1视频），已入库为误报（待处理看不到）",
 }

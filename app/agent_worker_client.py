@@ -622,4 +622,23 @@ class AgentWorkerClient:
         raise AgentWorkerError(last_error or "视频违章判定未返回 complete 事件")
 
 
+    async def extract_image_meter(
+        self,
+        *,
+        filename: str,
+        content: bytes,
+        content_type: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /api/image/extract，从仪表/抓拍图读出时间、车牌和车速。"""
+        await self._ensure_ready()
+        url = f"{_base_url()}/api/image/extract"
+        files = {"file": (filename or "speed.jpg", content, content_type or "image/jpeg")}
+        async with httpx.AsyncClient(timeout=self._timeout(), limits=_HTTP_LIMITS) as client:
+            resp = await client.post(url, files=files, headers=_bearer_headers() or None)
+            if resp.status_code >= 400:
+                self._raise_http(resp, prefix="图片车速识别失败：")
+            body = resp.json() if resp.content else {}
+            return body if isinstance(body, dict) else {}
+
+
 agent_worker_client = AgentWorkerClient()

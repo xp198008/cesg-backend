@@ -20,6 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import AsyncSessionLocal
 from app.jt808_openapi_client import Jt808OpenApiError, jt808_openapi_client
 from app.models import FtpUploadTask
+from app.scheduler_lock import should_run_schedulers
+from app.shared_scheduler_flag import SharedSchedulerFlag
 from app.sms_mas import send_mas_sms
 from app.timeutil import china_now_naive
 
@@ -27,13 +29,16 @@ logger = logging.getLogger(__name__)
 
 _WAKE_TEXT = "WAKEUP"
 _WAKE_GAP = timedelta(seconds=90)
-_STALL = timedelta(seconds=40)
-_SLOW_STALL = timedelta(seconds=180)
+_STALL = timedelta(seconds=180)
+_SLOW_STALL = timedelta(seconds=300)
 _FAST_RESUME = 6
+_WAIT_AFTER_DISPATCH = timedelta(seconds=120)
 _BATCH_GAP = timedelta(seconds=5)
 _MAX_ACTIVE_CARS = 2
 _CLICK_GAP = timedelta(seconds=15)
 _MAX_ITEMS = 4000
+_SKIP_RESUME = 2
+ftp_upload_flag = SharedSchedulerFlag("ftp_upload")
 _last_wake: dict[str, datetime] = {}
 _dispatch_locks: dict[str, asyncio.Lock] = {}
 _HOLD_TTL = timedelta(seconds=30)
@@ -64,17 +69,34 @@ def _as_dt(compact: str) -> datetime | None:
         return None
 
 
-def _acc_on(car_id: str) -> bool:
+def _car_ready(car_id: str) -> tuple[bool, str]:
+    """在线且点火才占上传名额；熄火、掉线整车跳过。"""
     from app.obd_mileage_daily import _connect_jt808
 
     conn = _connect_jt808(read_timeout=8)
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT acc FROM tgps_car WHERE id=%s LIMIT 1", (car_id,))
+            cur.execute(
+                "SELECT online, acc, car_status FROM tgps_car WHERE id=%s LIMIT 1",
+                (car_id,),
+            )
             row = cur.fetchone()
-            return str(row[0] if row else "1") == "1"
+            if not row:
+                return False, "车辆不在档案，跳过本车全部上传"
+            online, acc, car_status = row
+            if str(online or "") != "1":
+                return False, "车辆不在线，跳过本车全部上传"
+            if str(acc or "1") != "1":
+                return False, "车辆熄火，跳过本车全部上传"
+            try:
+                status = int(car_status or 0)
+            except (TypeError, ValueError):
+                status = 0
+            if status in (4, 6):
+                return False, "车辆离线或停用，跳过本车全部上传"
+            return True, ""
     except Exception:
-        return True
+        return True, ""
     finally:
         conn.close()
 
@@ -651,13 +673,13 @@ async def refresh_uploading() -> None:
         groups: dict[str, list[FtpUploadTask]] = {}
         for row in rows:
             groups.setdefault(row.car_id, []).append(row)
-        ordered_groups = sorted(
-            groups.items(),
-            key=lambda item: (
-                0 if any(r.last_dispatch_at and r.status in ("queued", "uploading") for r in item[1]) else 1,
-                item[0],
-            ),
-        )
+        def _group_rank(item: tuple[str, list[FtpUploadTask]]) -> tuple[int, int, str]:
+            rows = item[1]
+            growing = any(r.last_growth_at for r in rows if r.status in ("queued", "uploading"))
+            dispatched = any(r.last_dispatch_at and r.status in ("queued", "uploading") for r in rows)
+            return (0 if growing else 1, 0 if dispatched else 1, item[0])
+
+        ordered_groups = sorted(groups.items(), key=_group_rank)
         active_cars = 0
         for car_id, car_rows in ordered_groups:
             files = await asyncio.to_thread(_scan_car_files, car_id)
@@ -723,22 +745,40 @@ async def refresh_uploading() -> None:
             dispatch_times = [row.last_dispatch_at for row in batch if row.last_dispatch_at]
             latest_dispatch = max(dispatch_times) if dispatch_times else None
             grew = any(row.last_growth_at == now for row in peers)
+            wait_dispatch = latest_dispatch is not None and now - latest_dispatch < _WAIT_AFTER_DISPATCH
             stalled = latest_growth is None or now - latest_growth >= window
             quiet = latest_dispatch is None or now - latest_dispatch >= window
-            acc_on = await asyncio.to_thread(_acc_on, car_id)
-            if not acc_on:
-                head.message = "车辆熄火，唤醒后再继续上传"
-                head.updated_at = now
+            ready, skip_reason = await asyncio.to_thread(_car_ready, car_id)
+            if not ready:
+                for row in pending:
+                    row.status = "queued"
+                    row.message = skip_reason
+                    row.updated_at = now
                 continue
             busy = await media_hold_message(car_id)
             if busy:
                 head.message = busy
                 head.updated_at = now
                 continue
-            # 这一批还在落文件就不要再下发。停住超过窗口，才从还没完成的第一段续传。
-            # 同时只让有限辆车占着指令，其余在调度里排队，避免用户连点把终端打满。
+            no_bytes = int(head.bytes_size or 0) <= 0 and latest_growth is None
+            skipped_empty = "终端无数据" in (head.message or "")
+            too_many_retries = no_bytes and not wait_dispatch and (
+                skipped_empty
+                or int(head.resume_count or 0) >= _SKIP_RESUME
+            )
+            # 刚下发的指令先等文件落地，不要 40 秒就再发一次把传输打断。
             leaving_hold = "暂停上传" in (head.message or "")
-            in_flight = latest_dispatch is not None and (grew or not (stalled and quiet)) and not leaving_hold
+            in_flight = (
+                latest_dispatch is not None
+                and not leaving_hold
+                and (grew or wait_dispatch or not (stalled and quiet))
+            )
+            if too_many_retries:
+                for row in pending:
+                    row.status = "queued"
+                    row.message = "终端无数据，跳过本车全部上传"
+                    row.updated_at = now
+                continue
             if in_flight:
                 active_cars += 1
                 head.message = "正在上传"
@@ -769,11 +809,35 @@ class FtpUploadScheduler:
         self._last_run_at = ""
         self._last_error = ""
 
+    @property
+    def running(self) -> bool:
+        return self._running and self._task is not None and not self._task.done()
+
+    def _write_heartbeat(self, *, running: bool | None = None) -> None:
+        if not should_run_schedulers():
+            return
+        try:
+            ftp_upload_flag.write_state(
+                {
+                    "running": self.running if running is None else running,
+                    "last_run_at": self._last_run_at,
+                    "last_error": self._last_error,
+                }
+            )
+        except OSError as exc:
+            logger.warning("写入录像上传调度心跳失败: %s", exc)
+
     def start(self) -> None:
-        if self._running:
+        ftp_upload_flag.set_desired(True)
+        if not should_run_schedulers():
+            logger.info("已请求启动录像上传调度，等待持锁进程接管")
+            return
+        if self.running:
+            self._write_heartbeat(running=True)
             return
         self._running = True
         self._task = asyncio.create_task(self._loop(), name="ftp-upload-scheduler")
+        self._write_heartbeat(running=True)
 
     async def stop(self) -> None:
         self._running = False
@@ -783,15 +847,25 @@ class FtpUploadScheduler:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        self._write_heartbeat(running=False)
 
     def status(self) -> dict[str, Any]:
+        holder = should_run_schedulers()
+        st = ftp_upload_flag.read_state() if not holder else {}
+        if holder:
+            last_run_at = self._last_run_at
+            last_error = self._last_error
+            self._write_heartbeat()
+        else:
+            last_run_at = str(st.get("last_run_at") or "")
+            last_error = str(st.get("last_error") or "")
         return {
-            "running": self._running,
+            "running": ftp_upload_flag.resolve_running(local_running=self.running, is_holder=holder),
             "interval_seconds": 5,
             "max_active_cars": _MAX_ACTIVE_CARS,
             "click_gap_seconds": int(_CLICK_GAP.total_seconds()),
-            "last_run_at": self._last_run_at,
-            "last_error": self._last_error,
+            "last_run_at": last_run_at,
+            "last_error": last_error,
         }
 
     async def _loop(self) -> None:
@@ -804,6 +878,7 @@ class FtpUploadScheduler:
                 self._last_error = str(exc)[:180]
                 logger.exception("录像上传进度刷新失败")
             self._last_run_at = started.strftime("%Y-%m-%d %H:%M:%S")
+            self._write_heartbeat()
             await asyncio.sleep(5)
 
 

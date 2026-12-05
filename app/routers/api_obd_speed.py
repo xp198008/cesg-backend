@@ -28,6 +28,7 @@ from app.park_alarm_scheduler import park_alarm_scheduler
 from app.vehicle_jt808_sync import queue_snapshot, vehicle_jt808_sync_scheduler
 from app.org_jt808_sync import org_jt808_sync_scheduler
 from app.ftp_video_upload import upload_queue_snapshot
+from app.disk_cleanup_scheduler import disk_cleanup_scheduler
 
 router = APIRouter(tags=["obd-speed-check"])
 
@@ -65,6 +66,14 @@ async def obd_speed_check_status():
             "scheduler": vehicle_jt808_sync_scheduler.status(),
             "error": str(exc),
         }
+    run_mode_info = {"mode": 1, "acceptance": True, "label": "验收模式"}
+    try:
+        from app.run_mode import get_run_mode, mode_payload
+
+        async with AsyncSessionLocal() as db:
+            run_mode_info = mode_payload(await get_run_mode(db))
+    except Exception:
+        pass
     return {
         "ok": True,
         "scheduler": obd_speed_scheduler.status(),
@@ -75,6 +84,8 @@ async def obd_speed_check_status():
         "vehicle_jt808_sync": vehicle_sync_info,
         "org_jt808_sync": org_jt808_sync_scheduler.status(),
         "ftp_upload": await upload_queue_snapshot(),
+        "disk_cleanup": await disk_cleanup_scheduler.full_status(),
+        "run_mode": run_mode_info,
     }
 
 
@@ -155,6 +166,28 @@ async def vehicle_jt808_sync_run_once():
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "result": result, **snap}
+
+
+@router.post("/api/obd-speed-check/disk-cleanup/run-once")
+async def disk_cleanup_run_once():
+    """立即按规则清理：空间不足则逐步缩短 binlog 保留天数（最少 2 天）。"""
+    try:
+        result = await disk_cleanup_scheduler.run_once(force=True)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "result": result, "scheduler": await disk_cleanup_scheduler.full_status()}
+
+
+@router.post("/api/obd-speed-check/disk-cleanup/start")
+async def disk_cleanup_start():
+    disk_cleanup_scheduler.start()
+    return {"ok": True, "scheduler": await disk_cleanup_scheduler.full_status()}
+
+
+@router.post("/api/obd-speed-check/disk-cleanup/stop")
+async def disk_cleanup_stop():
+    await disk_cleanup_scheduler.stop()
+    return {"ok": True, "scheduler": await disk_cleanup_scheduler.full_status()}
 
 
 @router.post("/api/obd-speed-check/park-alarm/run-once")
@@ -419,7 +452,7 @@ _STATUS_PAGE = """<!DOCTYPE html>
 <body>
 <div class="wrap">
   <h1>后台运维</h1>
-  <div class="sub">OBD 监测 · OBD异常 · 报警异常 · AI 自动评估 · AI 接口 · 报警类型 · 地图接口 · 短信平台</div>
+  <div class="sub">OBD 监测 · OBD异常 · 报警异常 · AI 自动评估 · AI 接口 · 报警类型 · 车辆故障码 · 地图接口 · 短信平台</div>
 
   <div class="tabs">
     <button type="button" class="active" data-tab="status">监测状态</button>
@@ -428,6 +461,7 @@ _STATUS_PAGE = """<!DOCTYPE html>
     <button type="button" data-tab="ai">AI 评估</button>
     <button type="button" data-tab="aiapi">AI 接口</button>
     <button type="button" data-tab="alarms">报警类型</button>
+    <button type="button" data-tab="faultcode">车辆故障码</button>
     <button type="button" data-tab="map">地图接口管理</button>
     <button type="button" data-tab="sms">短信平台接口</button>
   </div>
@@ -492,8 +526,17 @@ _STATUS_PAGE = """<!DOCTYPE html>
     </div>
     <div class="card">
       <h2><span class="dot" id="dotFtpUpload"></span>历史录像上传调度</h2>
-      <p class="muted" style="margin-bottom:10px">页面点上传只把任务写入队列。这里的调度每 5 秒执行，同时最多 2 辆车下发上传指令。同一辆车 15 秒内重复点击不会再次入库。</p>
+      <p class="muted" style="margin-bottom:10px">页面点上传只把任务写入队列。调度每 5 秒执行，同时最多 2 辆在线车辆下发上传。熄火、掉线或反复无数据的车整车跳过，不占名额。</p>
       <table id="tblFtpUpload"><tr><td colspan="2">加载中…</td></tr></table>
+    </div>
+    <div class="card">
+      <h2><span class="dot" id="dotDiskCleanup"></span>系统盘自动清理</h2>
+      <p class="muted" style="margin-bottom:10px">系统盘占用 ≥ 85% 或剩余不足 8GB 时，自动清理 MySQL binlog。最少保留 2 天，避免把已追上的从库打乱。也可手动立即清理。</p>
+      <div class="btns" style="margin:0 0 10px">
+        <button id="btnDiskCleanupToggle" class="ghost">加载中…</button>
+        <button id="btnDiskCleanupRun" class="success">立即清理</button>
+      </div>
+      <table id="tblDiskCleanup"><tr><td colspan="2">加载中…</td></tr></table>
     </div>
     <div class="card">
       <h2><span class="dot" id="dotRun"></span>最近一轮执行结果</h2>
@@ -733,6 +776,39 @@ _STATUS_PAGE = """<!DOCTYPE html>
       </div>
     </div>
   </div>
+
+  <div id="panel-faultcode" class="panel">
+    <div class="card">
+      <h2>车辆故障码</h2>
+      <p class="muted" style="margin-bottom:12px">
+        数据写在 808 库 <code>jt808.vehicle_fault_code</code>，不进 CESG。实时监控用故障码对照「故障内容」，也给大模型使用。
+        上传 Excel 只需四列：底盘号（或底盘型号）、发动机号（或发动机型号）、故障码、故障内容。底盘号、发动机号、故障码都相同则覆盖该条，否则追加。
+      </p>
+      <div class="btns">
+        <input id="fcFile" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+        <button id="btnFcUpload" class="success" type="button">上传导入</button>
+        <button id="btnFcReload" class="ghost" type="button">刷新</button>
+        <span class="muted" id="fcMsg"></span>
+      </div>
+      <div class="filters">
+        <label>关键字<input id="fcKeyword" placeholder="故障码 / 故障内容 / 底盘 / 发动机"></label>
+        <button id="btnFcQuery" type="button">查询</button>
+      </div>
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>底盘号</th><th>发动机号</th><th>故障码</th><th>故障内容</th>
+          </tr>
+        </thead>
+        <tbody id="fcBody"><tr><td colspan="5">加载中…</td></tr></tbody>
+      </table>
+      <div class="pager">
+        <button id="btnFcPrev" class="ghost" type="button">上一页</button>
+        <span id="fcPageInfo">—</span>
+        <button id="btnFcNext" class="ghost" type="button">下一页</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <div class="modal-mask show" id="opsGate">
@@ -756,7 +832,7 @@ _STATUS_PAGE = """<!DOCTYPE html>
     <div class="form-grid">
       <label>类型编码</label><input id="fCode" readonly placeholder="自动生成">
       <label>类型名称</label><input id="fName" placeholder="必填">
-      <label>最小间隔(分)</label><input id="fInterval" type="number" min="0" value="15">
+      <label>最小间隔(分)</label><input id="fInterval" type="number" min="0" value="30">
       <label>状态</label>
       <select id="fStatus"><option value="启用">启用</option><option value="停用">停用</option></select>
       <label>安全级别</label>
@@ -817,6 +893,7 @@ document.querySelectorAll(".tabs button").forEach((btn) => {
     const panel = $("panel-" + btn.dataset.tab);
     if (panel) panel.classList.add("active");
     if (btn.dataset.tab === "alarms") loadAlarms();
+    if (btn.dataset.tab === "faultcode") loadFaultCodes();
     if (btn.dataset.tab === "map") loadMapConfig();
     if (btn.dataset.tab === "sms") loadSmsConfig();
     if (btn.dataset.tab === "aiapi") loadAiApiConfig();
@@ -859,6 +936,7 @@ function renderStatus(data) {
   renderFuelSync(data.obd_fuel_sync || {});
   renderParkAlarm(data.park_alarm_scheduler || {});
   renderFtpUpload(data.ftp_upload || {});
+  renderDiskCleanup(data.disk_cleanup || {});
   renderVehicleSync(data.vehicle_jt808_sync || {});
     renderRun(s.last_result, s.last_error);
   const deb = $("debounceSec");
@@ -939,13 +1017,53 @@ function renderFtpUpload(info) {
   let html =
     row("循环运行中", ps.running ? '<span class="okc">运行中</span>' : '<span class="err">已停止</span>') +
     row("扫描间隔", esc(ps.interval_seconds || 5) + " 秒") +
-    row("同时上传车辆上限", `<b>${esc(ps.max_active_cars || 2)}</b> 辆`) +
+    row("同时上传车辆上限", `<b>${esc(ps.max_active_cars || 2)}</b> 辆在线车辆`) +
     row("连点保护", esc(ps.click_gap_seconds || 15) + " 秒内重复点击不重复入库") +
     row("排队段数", `<b>${esc(queued)}</b>`) +
     row("正在上传段数", `<b>${esc(uploading)}</b> / ${esc(cars)} 辆车`) +
     row("已完成段数", `<b>${esc(done)}</b>`) +
     row("最近执行时间", esc(ps.last_run_at || "尚未执行"));
   if (ps.last_error) html += row("说明", `<span class="err">${esc(ps.last_error)}</span>`);
+  box.innerHTML = html;
+}
+
+let diskCleanupRunning = false;
+
+function renderDiskCleanup(info) {
+  const disk = info.disk || {};
+  const binlog = info.binlog || {};
+  diskCleanupRunning = !!info.running;
+  const low = !!disk.low;
+  let dot = "bad";
+  if (info.running && !low && !info.last_error) dot = "ok";
+  else if (info.running) dot = "warn";
+  const el = $("dotDiskCleanup");
+  if (el) el.className = "dot " + dot;
+  const btn = $("btnDiskCleanupToggle");
+  if (btn) {
+    btn.disabled = false;
+    if (diskCleanupRunning) {
+      btn.className = "danger";
+      btn.textContent = "停止自动清理";
+    } else {
+      btn.className = "success";
+      btn.textContent = "启动自动清理";
+    }
+  }
+  const box = $("tblDiskCleanup");
+  if (!box) return;
+  let html =
+    row("循环运行中", info.running ? '<span class="okc">运行中</span>' : '<span class="err">已停止</span>') +
+    row("检查间隔", esc(info.interval_seconds || 120) + " 秒") +
+    row("触发条件", "占用 ≥ " + esc(info.threshold_used_pct || 85) + "% 或剩余 < " + esc(info.threshold_free_h || "8.0 GB")) +
+    row("最少保留", esc(info.min_keep_days || 2) + " 天 binlog") +
+    row("系统盘", esc(disk.path || "/") + "　" + (low ? '<span class="err">空间偏紧</span>' : '<span class="okc">正常</span>')) +
+    row("容量", esc(disk.used_h || "—") + " / " + esc(disk.total_h || "—") + "（已用 " + esc(disk.used_pct ?? "—") + "%，剩余 " + esc(disk.free_h || "—") + "）") +
+    row("MySQL binlog", (binlog.enabled === false ? "未启用" : ("<b>" + esc(binlog.count ?? info.last_binlog_count ?? "—") + "</b> 个，" + esc(binlog.bytes_h || info.last_binlog_h || "—")))) +
+    row("最近执行", esc(info.last_run_at || "尚未执行")) +
+    row("最近动作", esc(info.last_action || "—"));
+  if (info.last_error) html += row("说明", `<span class="err">${esc(info.last_error)}</span>`);
+  if (binlog.error) html += row("binlog", `<span class="err">${esc(binlog.error)}</span>`);
   box.innerHTML = html;
 }
 
@@ -1322,6 +1440,35 @@ $("btnVehicleSyncRun").onclick = async () => {
   loadStatus();
 };
 
+$("btnDiskCleanupToggle").onclick = async () => {
+  const btn = $("btnDiskCleanupToggle");
+  btn.disabled = true;
+  btn.textContent = diskCleanupRunning ? "停止中…" : "启动中…";
+  try {
+    await apiJson(
+      diskCleanupRunning ? "/api/obd-speed-check/disk-cleanup/stop" : "/api/obd-speed-check/disk-cleanup/start",
+      { method: "POST" }
+    );
+  } catch (e) {
+    alert("操作失败：" + e);
+  }
+  loadStatus();
+};
+
+$("btnDiskCleanupRun").onclick = async () => {
+  const btn = $("btnDiskCleanupRun");
+  btn.disabled = true; btn.textContent = "清理中…";
+  try {
+    const data = await apiJson("/api/obd-speed-check/disk-cleanup/run-once", { method: "POST" });
+    const r = data.result || {};
+    alert(r.action || "已执行");
+  } catch (e) {
+    alert("清理失败：" + e);
+  }
+  btn.disabled = false; btn.textContent = "立即清理";
+  loadStatus();
+};
+
 $("btnParkAlarmRun").onclick = async () => {
   const btn = $("btnParkAlarmRun");
   btn.disabled = true; btn.textContent = "扫描中…";
@@ -1433,7 +1580,7 @@ function openAlarmModal(row) {
   $("alModalTitle").textContent = row ? "编辑报警类型" : "新增报警类型";
   $("fCode").value = row ? (row.type_code || "") : "";
   $("fName").value = row ? (row.type_name || "") : "";
-  $("fInterval").value = row ? (row.min_interval_minutes ?? 15) : 15;
+  $("fInterval").value = row ? (row.min_interval_minutes ?? 30) : 30;
   $("fStatus").value = row ? (row.status || "启用") : "启用";
   $("fLevel").value = row ? (row.safety_level || "中") : "中";
   $("alModal").classList.add("show");
@@ -1830,12 +1977,87 @@ $("btnAiRun").onclick = async () => {
 
 $("btnAiRefresh").onclick = () => loadAiStatus();
 
+let fcPage = 1;
+const fcPageSize = 20;
+
+function renderFaultCodes(data) {
+  const items = (data && data.items) || [];
+  const total = Number(data && data.total) || 0;
+  const pages = Math.max(1, Math.ceil(total / fcPageSize));
+  if (fcPage > pages) fcPage = pages;
+  $("fcPageInfo").textContent = total ? ("第 " + fcPage + " / " + pages + " 页，共 " + total + " 条") : "暂无数据";
+  if (!items.length) {
+    if (total && fcPage > 1) {
+      fcPage = pages;
+      loadFaultCodes();
+      return;
+    }
+    $("fcBody").innerHTML = '<tr><td colspan="4">暂无故障码。请上传含底盘号、发动机号、故障码、故障内容的 Excel。</td></tr>';
+    return;
+  }
+  $("fcBody").innerHTML = items.map((item) => (
+    "<tr><td>" + esc(item.chassis_no) + "</td><td>" + esc(item.engine_no) +
+    "</td><td>" + esc(item.fault_code) + "</td><td>" + esc(item.fault_content) + "</td></tr>"
+  )).join("");
+}
+
+async function loadFaultCodes() {
+  const q = ($("fcKeyword").value || "").trim();
+  const url = "/api/obd-status/fault-codes?page=" + fcPage + "&page_size=" + fcPageSize + "&q=" + encodeURIComponent(q);
+  try {
+    const res = await authFetch(url);
+    if (res.status === 401) { showOpsGate("请输入 admin 密码"); return; }
+    const data = await res.json();
+    if (!res.ok) {
+      $("fcMsg").textContent = (data && data.detail) || "加载失败";
+      return;
+    }
+    renderFaultCodes(data);
+  } catch (e) {
+    $("fcMsg").textContent = "加载失败：" + e;
+  }
+}
+
+$("btnFcQuery").onclick = () => { fcPage = 1; loadFaultCodes(); };
+$("btnFcReload").onclick = () => loadFaultCodes();
+$("btnFcPrev").onclick = () => { if (fcPage > 1) { fcPage -= 1; loadFaultCodes(); } };
+$("btnFcNext").onclick = () => { fcPage += 1; loadFaultCodes(); };
+$("fcKeyword").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") { fcPage = 1; loadFaultCodes(); }
+});
+$("btnFcUpload").onclick = async () => {
+  const input = $("fcFile");
+  const file = input.files && input.files[0];
+  if (!file) { $("fcMsg").textContent = "请先选择 Excel"; return; }
+  const btn = $("btnFcUpload");
+  btn.disabled = true;
+  $("fcMsg").textContent = "导入中…";
+  try {
+    const body = new FormData();
+    body.append("file", file);
+    const res = await authFetch("/api/obd-status/fault-codes/upload", { method: "POST", body });
+    if (res.status === 401) { showOpsGate("请输入 admin 密码"); return; }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      $("fcMsg").textContent = (data && data.detail) || "导入失败";
+      return;
+    }
+    $("fcMsg").textContent = "覆盖 " + (data.updated || 0) + " 条，新增 " + (data.inserted || 0) + " 条";
+    input.value = "";
+    fcPage = 1;
+    loadFaultCodes();
+  } catch (e) {
+    $("fcMsg").textContent = "导入失败：" + e;
+  }
+  btn.disabled = false;
+};
+
 function startOpsPage() {
   if (opsReady) return;
   opsReady = true;
   hideOpsGate();
   const hash = (location.hash || "").replace("#", "");
-  if (hash === "alarms" || hash === "map" || hash === "ai" || hash === "aiapi" || hash === "sms" || hash === "anomaly" || hash === "blocked") {
+  if (hash === "alarms" || hash === "faultcode" || hash === "map" || hash === "ai" || hash === "aiapi" || hash === "sms" || hash === "anomaly" || hash === "blocked") {
     const btn = document.querySelector('.tabs button[data-tab="' + hash + '"]');
     if (btn) btn.click();
     else loadStatus();

@@ -54,6 +54,7 @@ from app.violation_ai_assessment import (
     run_violation_ai_assessment,
 )
 from app.violation_filters import (
+    camera_obstruction_type_clause,
     violation_list_visibility,
     violation_non_obd_has_media_clause,
 )
@@ -113,6 +114,11 @@ def _candidate_where(disabled_names: list[str], defer_ids: list[int]):
         ),
         violation_list_visibility(disabled_names),
         violation_non_obd_has_media_clause(),
+        or_(
+            VehicleViolation.violation_type_name.is_(None),
+            VehicleViolation.violation_type_name == "",
+            ~camera_obstruction_type_clause(),
+        ),
     ]
     if defer_ids:
         clauses.append(VehicleViolation.id.notin_(defer_ids))

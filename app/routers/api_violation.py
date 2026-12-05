@@ -48,7 +48,7 @@ from app.alarm_type_gate import (
 )
 from app.violation_risk import resolve_risk_level, risk_level_label
 from app.amap_regeo import resolve_address_wgs84
-from app.violation_address_fill import ensure_violation_address
+from app.violation_address_fill import ensure_violation_address, fill_violation_addresses
 from app.violation_ai_assessment import (
     AiRefusalError,
     get_violation_ai_assessment,
@@ -67,6 +67,38 @@ logger = logging.getLogger(__name__)
 
 # 与前端报表日报/报警选择车辆上限一致，避免一次 IN 过多车牌拖垮查询。
 VIOLATION_LIST_MAX_PLATES = 80
+
+# 警情统计列：报警总数来自 808，已处理按安全管理状态回填。
+_ALARM_STAT_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("speeding", ("超速",)),
+    ("fatigue", ("疲劳",)),
+    ("smoking", ("抽烟", "吸烟")),
+    ("singleDriving", ("单手",)),
+    ("seatBelt", ("安全带",)),
+    ("driverMonitor", ("挂空档", "空档", "离岗")),
+    ("phone", ("打电话", "接打电话")),
+    ("distraction", ("分神",)),
+)
+_ALARM_STAT_BUCKET_KEYS = tuple(key for key, _words in _ALARM_STAT_BUCKETS) + ("other",)
+_ALARM_STAT_PENDING = frozenset({"", "待处理"})
+
+
+def _alarm_stat_bucket(type_name: str | None) -> str:
+    text = _strip_alarm_level_suffix(type_name or "")
+    for key, words in _ALARM_STAT_BUCKETS:
+        if any(word in text for word in words):
+            return key
+    return "other"
+
+
+def _empty_alarm_stat_buckets() -> dict[str, dict[str, int]]:
+    return {key: {"total": 0, "handled": 0} for key in _ALARM_STAT_BUCKET_KEYS}
+
+
+def _plate_stat_key(plate: str | None) -> str:
+    text = (plate or "").replace("\u3000", " ").strip()
+    compact = text.replace(" ", "").upper()
+    return compact or text
 
 
 class ViolationHandleIn(BaseModel):
@@ -404,13 +436,6 @@ async def _load_org_company_maps(db: AsyncSession) -> tuple[dict[int, str | None
     return dict(company_map), dict(parent_map), dict(fleet_map)
 
 
-def _leaf_org_name(company_id: int | None, company_map: dict[int, str | None]) -> str:
-    """车辆实际挂靠组织名（叶子，如站点/组），不抬到车队或上级公司。"""
-    if not company_id:
-        return ""
-    return (company_map.get(int(company_id)) or "").strip()
-
-
 def _apply_vehicle_display_fields(
     out: dict[str, Any],
     *,
@@ -421,18 +446,17 @@ def _apply_vehicle_display_fields(
     fleet_map: dict[int, str | None],
     drivers: dict[int, Driver],
 ) -> dict[str, Any]:
-    """安全监控/违章列表：所属公司用车辆挂靠组织名，车队名仍按组织树上溯。"""
+    """与基础数据车辆信息同一套：所属公司、所属车队按组织名拆分。"""
     cid = vehicle.company_id if vehicle is not None else company_id
-    leaf_name = _leaf_org_name(cid, company_map)
-    _, display_fleet = _vehicle_list_company_fleet_names(
+    display_company, display_fleet = _vehicle_list_company_fleet_names(
         cid,
         vehicle.fleet_id if vehicle is not None else None,
         company_map,
         parent_map,
         fleet_map,
     )
-    out["company_name"] = leaf_name or "—"
-    out["fleet_name"] = display_fleet or ""
+    out["company_name"] = (display_company or "").strip() or "—"
+    out["fleet_name"] = (display_fleet or "").strip()
     if vehicle is not None:
         out["vehicle_type"] = vehicle.vehicle_type or ""
         out["resolved_vehicle_id"] = vehicle.id
@@ -469,7 +493,11 @@ async def _rows_out(
     company_map, parent_map, fleet_map = await _load_org_company_maps(db)
     risk_map = await load_alarm_type_risk_map(db)
     items: list[dict[str, Any]] = []
-    # 列表不做逆地理：地址补全只在详情/处理弹窗，避免列表被高德请求拖慢
+    # 当前页有坐标无地址时补全（限制联网条数）；其余交给后台回填
+    try:
+        await fill_violation_addresses(db, rows, max_network=12)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("列表地址补全失败: %s", exc)
     for row in rows:
         out = _row_out(row, ticket_by_biz, risk_map=risk_map)
         vehicle = vehicles.get(int(row.vehicle_id)) if row.vehicle_id else None
@@ -503,7 +531,16 @@ async def _row_out_enriched(db: AsyncSession, row: VehicleViolation, ticket_by_b
             if ticket is not None:
                 ticket_by_biz[bn] = ticket
     items = await _rows_out(db, [row], ticket_by_biz)
-    return items[0]
+    item = items[0]
+    if (row.source or "").strip() == "obd_speed" and row.vehicle_id and row.lng is not None and row.lat is not None:
+        from app.obd_speed_monitor import snap_display_for_vehicle
+
+        snapped = await snap_display_for_vehicle(db, int(row.vehicle_id), float(row.lng), float(row.lat))
+        if snapped:
+            item.update(snapped)
+        else:
+            item["map_snap"] = "gps"
+    return item
 
 
 def _row_out(
@@ -815,6 +852,59 @@ async def violation_list(
     }
 
 
+@router.get("/alarm-handle-stats")
+async def violation_alarm_handle_stats(
+    start_time: str | None = Query(None),
+    end_time: str | None = Query(None),
+    plate_no: str | None = Query(None),
+    x_org_id: str | None = Header(None, alias="X-Org-Id"),
+    x_user_id: str | None = Header(None, alias="X-User-Id"),
+    db: AsyncSession = Depends(get_db),
+):
+    """警情统计用：按车牌汇总安全管理里各类型报警总数 / 已处理数。
+
+    已处理 = 不是「待处理」（含误报、待审核、已处理、罚单待处理），与人工处理动作对齐。
+    """
+    q = await _scoped_query(db, x_org_id, None, x_user_id)
+    start_dt = _parse_violation_query_time(start_time, end_of_day=False)
+    end_dt = _parse_violation_query_time(end_time, end_of_day=True)
+    start_dt, end_dt, _meta = _clamp_violation_query_range(start_dt, end_dt)
+    if start_dt is not None:
+        q = q.where(VehicleViolation.violation_time >= start_dt)
+    if end_dt is not None:
+        q = q.where(VehicleViolation.violation_time <= end_dt)
+    plates = [p.strip() for p in str(plate_no or "").replace("，", ",").split(",") if p.strip()]
+    if plates:
+        q = q.where(VehicleViolation.plate_no.in_(plates))
+    sub = q.with_only_columns(
+        VehicleViolation.plate_no,
+        VehicleViolation.violation_type_name,
+        VehicleViolation.status,
+    ).subquery()
+    grouped = (
+        await db.execute(
+            select(
+                sub.c.plate_no,
+                sub.c.violation_type_name,
+                sub.c.status,
+                func.count().label("n"),
+            ).group_by(sub.c.plate_no, sub.c.violation_type_name, sub.c.status)
+        )
+    ).all()
+    by_plate: dict[str, dict[str, dict[str, int]]] = {}
+    for plate, type_name, status, n in grouped:
+        key = _plate_stat_key(plate)
+        if not key:
+            continue
+        bucket = _alarm_stat_bucket(type_name)
+        count = int(n or 0)
+        slot = by_plate.setdefault(key, _empty_alarm_stat_buckets())
+        slot[bucket]["total"] += count
+        if str(status or "").strip() not in _ALARM_STAT_PENDING:
+            slot[bucket]["handled"] += count
+    return {"ok": True, "by_plate": by_plate}
+
+
 @router.get("/recent-pending")
 async def violation_recent_pending(
     after_id: int = Query(0, ge=0),
@@ -874,13 +964,64 @@ async def violation_recent_pending(
     }
 
 
+async def _filter_alerts_by_vehicle_alloc(
+    alerts: list[dict],
+    x_user_id: str | None,
+    request: Request,
+) -> list[dict]:
+    """有车辆分配规则时，弹窗只留分配范围内的车。无规则或管理员保持原样。"""
+    if not alerts:
+        return alerts
+    uid = parse_user_id_header(x_user_id)
+    if uid is None:
+        session_uid = getattr(request.state, "user_id", None)
+        if session_uid is not None and str(session_uid).strip().isdigit():
+            uid = int(session_uid)
+    if uid is None:
+        return alerts
+    from app.database import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as db:
+        if not await user_has_vehicle_alloc_rules(db, uid):
+            return alerts
+        allowed_ids = await resolve_allowed_vehicle_ids(db, uid)
+        if allowed_ids is None:
+            return alerts
+        if not allowed_ids:
+            return []
+        allowed = {int(item) for item in allowed_ids}
+        plates = {
+            (plate or "").strip()
+            for plate in (
+                await db.execute(select(Vehicle.plate_no).where(Vehicle.id.in_(list(allowed))))
+            ).scalars().all()
+            if (plate or "").strip()
+        }
+    kept: list[dict] = []
+    for item in alerts:
+        vid = item.get("vehicle_id")
+        try:
+            if vid is not None and str(vid).strip() != "" and int(vid) in allowed:
+                kept.append(item)
+                continue
+        except (TypeError, ValueError):
+            pass
+        plate = str(item.get("plate_no") or "").strip()
+        if plate and plate in plates:
+            kept.append(item)
+    return kept
+
+
 @router.get("/alert-cache")
 async def violation_alert_cache(
+    request: Request,
     after_seq: int = Query(-1, ge=-1, le=2_147_483_647),
     x_org_id: str | None = Header(None, alias="X-Org-Id"),
+    x_user_id: str | None = Header(None, alias="X-User-Id"),
 ):
     """新增报警缓存增量。after_seq=-1 只取当前水位（登录时调用一次），
-    之后带上次返回的 max_seq 轮询，有新条目即弹窗。按 X-Org-Id 过滤可见公司。
+    之后带上次返回的 max_seq 轮询，有新条目即弹窗。按 X-Org-Id 过滤可见公司，
+    有车辆分配规则时再按分配车辆过滤。
     停用报警类型的历史/缓存条目一并隐藏。
     无新报警时不碰 SQLite，避免启动回填占锁时把看板轮询卡到几十秒。"""
     alerts, max_seq = get_alerts_after(after_seq)
@@ -913,7 +1054,9 @@ async def violation_alert_cache(
                     alerts = [a for a in alerts if a.get("company_id") is None or a.get("company_id") in subtree]
         except HTTPException:
             pass
-    # 已交给前端播报的从缓存删掉，避免下次轮询再推同一条
+    alerts = await _filter_alerts_by_vehicle_alloc(alerts, x_user_id, request)
+    # 已交给当前用户播报的从缓存删掉，避免下次轮询再推同一条。
+    # 不在分配范围内的不删，留给有权限的账号。
     acknowledge_alerts([a.get("id") for a in alerts])
     return {"ok": True, "items": alerts, "max_seq": max_seq}
 
@@ -1147,6 +1290,14 @@ async def violation_manual(
 async def violation_detail(violation_id: int, request: Request, db: AsyncSession = Depends(get_db)):
     row = await _get_visible_violation_or_404(db, violation_id, request)
     return {"ok": True, "data": await _row_out_enriched(db, row)}
+
+
+@router.get("/{violation_id}/speed-evidence")
+async def violation_speed_evidence(violation_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    row = await _get_visible_violation_or_404(db, violation_id, request)
+    from app.overspeed_evidence import list_speed_evidence
+
+    return await list_speed_evidence(db, row)
 
 
 @router.post("/{violation_id}/fetch-device-media")

@@ -22,8 +22,8 @@ from app.timeutil import china_now_naive
 from app.violation_risk import RISK_MID
 
 _MAX_ALERTS = 200
-# 与报警类型字典默认 min_interval_minutes=15 对齐
-_TYPE_INTERVAL_SEC = 15 * 60
+# 与报警类型字典默认 min_interval_minutes=30 对齐
+_TYPE_INTERVAL_SEC = 30 * 60
 _lock = Lock()
 
 
@@ -285,7 +285,11 @@ def get_alerts_after(after_seq: int) -> tuple[list[dict[str, Any]], int]:
     def _read(seq, alerts, broadcasted, _now):
         if after_seq < 0:
             return seq, alerts, broadcasted, ([], seq)
-        outgoing = [a for a in alerts if int(a.get("seq") or 0) > after_seq]
+        outgoing = [
+            a for a in alerts
+            if int(a.get("seq") or 0) > after_seq
+            and "遮挡摄像头" not in str(a.get("violation_type_name") or "")
+        ]
         return seq, alerts, broadcasted, (outgoing, seq)
 
     return _mutate(_read)

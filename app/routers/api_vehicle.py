@@ -24,9 +24,8 @@ from app import jt808_vehicle
 from app.database import get_db
 from app.button_permissions import (
     VEHICLE_ADD,
-    VEHICLE_BATCH_DELETE,
-    VEHICLE_DELETE,
     VEHICLE_EDIT,
+    VEHICLE_LOGICAL_DELETE,
     require_button_permission,
 )
 from app.vehicle_jt808_sync import mark_pending, vehicle_jt808_sync_scheduler
@@ -53,6 +52,7 @@ from app.risk_profile_service import (
     load_org_company_maps,
     resolve_selected_to_local_org_ids,
 )
+from app.vehicle_active import deleted_vehicle_status_clause, disabled_vehicle_status_clause
 from app.vehicle_alloc_scope import (
     apply_vehicle_id_scope,
     parse_user_id_header,
@@ -209,12 +209,36 @@ def _vehicle_list_company_fleet_names(
             company_map.get(fleet_org_id),
         )
 
-    # 3) 找不到“车队”，且本级名称含“项目/组”等：所属公司=上级，车队为空
-    if _is_project_or_group_like_name(company_name):
-        return _parent_org_name(company_id, company_map, parent_map), None
-
-    # 4) 其它情况维持原逻辑
-    return company_name, fleet_map.get(fleet_id) if fleet_id else None
+    # 3) 没有名为车队的节点：最近一级带「公司」的组织是所属公司，其下项目/班组/收运是车队
+    chain: list[int] = []
+    current: int | None = int(company_id)
+    seen: set[int] = set()
+    while current and current not in seen:
+        seen.add(current)
+        chain.append(current)
+        current = parent_map.get(current)
+    company_org_id = None
+    for org_id in chain:
+        name = (company_map.get(org_id) or "").strip()
+        if "公司" in name:
+            company_org_id = org_id
+            break
+    if company_org_id is None:
+        if _is_project_or_group_like_name(company_name):
+            return _parent_org_name(company_id, company_map, parent_map), company_name
+        return company_name, fleet_map.get(fleet_id) if fleet_id else None
+    below: list[str] = []
+    for org_id in chain:
+        if org_id == company_org_id:
+            break
+        part = (company_map.get(org_id) or "").strip()
+        if part:
+            below.append(part)
+    below.reverse()
+    fleet_label = "/".join(below) if below else None
+    if not fleet_label and fleet_id:
+        fleet_label = (fleet_map.get(fleet_id) or "").strip() or None
+    return (company_map.get(company_org_id) or "").strip() or None, fleet_label
 
 
 def _org_level_names(
@@ -1695,6 +1719,7 @@ async def _build_vehicle_list_query(
     plate_no: str | None,
     device_no: str | None,
     status: str | None,
+    active_only: bool,
     company_id: int | None,
     company_ids: str | None,
     scope_org_tree: bool,
@@ -1702,7 +1727,7 @@ async def _build_vehicle_list_query(
     x_user_id: str | None,
     ids: str | None = None,
 ):
-    q = select(Vehicle)
+    q = select(Vehicle).where(~deleted_vehicle_status_clause())
     allowed_vehicle_ids = await resolve_allowed_vehicle_ids(db, parse_user_id_header(x_user_id))
     q = apply_vehicle_id_scope(q, allowed_vehicle_ids)
     if wants_org_tree_scope(scope_org_tree, x_org_id):
@@ -1726,6 +1751,8 @@ async def _build_vehicle_list_query(
         )
     if status:
         q = q.where(Vehicle.status == status)
+    elif active_only:
+        q = q.where(~disabled_vehicle_status_clause())
     selected_raw = _parse_company_filter_ids(company_id, company_ids)
     if selected_raw:
         parent_map, _, gid_to_local, _ = await load_org_company_maps(db)
@@ -1746,6 +1773,7 @@ async def vehicle_list(
     plate_no: str | None = Query(None),
     device_no: str | None = Query(None),
     status: str | None = Query(None),
+    active_only: bool = Query(False, description="业务页下拉：不返回停用车辆"),
     company_id: int | None = Query(None),
     company_ids: str | None = Query(None),
     scope_org_tree: bool = Query(False),
@@ -1762,6 +1790,7 @@ async def vehicle_list(
         plate_no=plate_no,
         device_no=device_no,
         status=status,
+        active_only=active_only,
         company_id=company_id,
         company_ids=company_ids,
         scope_org_tree=scope_org_tree,
@@ -2021,6 +2050,7 @@ async def export_vehicle_carinfos(
         plate_no=plate_no,
         device_no=device_no,
         status=status,
+        active_only=False,
         company_id=company_id,
         company_ids=company_ids,
         scope_org_tree=scope_org_tree,
@@ -2113,38 +2143,58 @@ async def vehicle_delete(
     db: AsyncSession = Depends(get_db),
     x_user_id: str | None = Header(None, alias="X-User-Id"),
 ):
-    await require_button_permission(db, x_user_id, (VEHICLE_DELETE, VEHICLE_BATCH_DELETE), "删除")
+    """逻辑删除：记录保留，基础资料和业务列表都不再展示。设备号按停用方式加 S，避免继续占号。"""
+    await require_button_permission(db, x_user_id, (VEHICLE_LOGICAL_DELETE,), "车辆删除")
     row = (await db.execute(select(Vehicle).where(Vehicle.id == vehicle_id))).scalar_one_or_none()
     if not row:
         raise HTTPException(status_code=404, detail="车辆不存在")
+    if _norm(row.status).split(",")[0] in {"已删除", "deleted"}:
+        return {"ok": True, "jt808_sync": "skipped"}
     plate_no = row.plate_no
     plate_color = row.plate_color
-    main_dev = await db.scalar(
-        select(VehicleDevice.device_no)
-        .where(VehicleDevice.vehicle_id == vehicle_id, VehicleDevice.is_main.is_(True))
-        .limit(1)
-    )
-    if not main_dev:
-        main_dev = await db.scalar(
-            select(VehicleDevice.device_no).where(VehicleDevice.vehicle_id == vehicle_id).limit(1)
-        )
+    devices = (
+        await db.scalars(select(VehicleDevice).where(VehicleDevice.vehicle_id == vehicle_id))
+    ).all()
+    main_dev = next((item.device_no for item in devices if item.is_main), None)
+    if not main_dev and devices:
+        main_dev = devices[0].device_no
+    bare_dev = _bare_device_no(main_dev)
+    for item in devices:
+        occupied = _occupy_disabled_device_no(item.device_no)
+        if occupied and occupied != _norm(item.device_no):
+            item.device_no = occupied
+    row.status = "已删除"
+    # 标成已同步，避免定时任务把已删除车辆再次写入 808 监控树。
+    row.jt808_sync_status = "success"
+    row.jt808_sync_error = None
+    row.jt808_sync_old_device_no = None
     await write_vehicle_operation_log(
         db,
         request=request,
         x_user_id=x_user_id,
         action="删除",
-        content=f"删除车辆信息：{plate_no or '--'}",
+        content=f"逻辑删除车辆：{plate_no or '--'}，基础资料中不再显示",
         plate=plate_no,
         plate_color=plate_color,
-        device_no=_norm(main_dev),
+        device_no=bare_dev or _norm(main_dev),
     )
-    await db.execute(
-        delete(VehicleAllocRuleVehicle).where(VehicleAllocRuleVehicle.vehicle_id == vehicle_id)
-    )
-    await db.execute(delete(VehicleDevice).where(VehicleDevice.vehicle_id == vehicle_id))
-    await db.execute(delete(Vehicle).where(Vehicle.id == vehicle_id))
     await db.commit()
-    jt808_result = await jt808_vehicle.delete_now(main_dev, plate_no) if (main_dev or plate_no) else None
+    from app.vehicle_alloc_scope import clear_monitor_scope_cache
+
+    clear_monitor_scope_cache()
+    delete_ids = []
+    for raw in (bare_dev, main_dev, *(item.device_no for item in devices)):
+        text = _norm(raw)
+        if text and text not in delete_ids:
+            delete_ids.append(text)
+    jt808_result = None
+    if delete_ids or plate_no:
+        for device_no in delete_ids or [None]:
+            result = await jt808_vehicle.delete_now(device_no, plate_no)
+            if result is True:
+                jt808_result = True
+            elif jt808_result is None:
+                jt808_result = result
     return {"ok": True, "jt808_sync": _jt808_sync_status(jt808_result)}
 
 

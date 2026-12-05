@@ -15,6 +15,7 @@ from app.database import get_db
 from app.models import OrgCompany, SysRole, SysUser
 from app.permission_names import permission_ids_to_piped_titles, remark_text_for_stored_role
 from app.risk_profile_service import load_org_company_maps, resolve_selected_to_local_org_ids
+from app.run_mode import is_acceptance_mode, merge_hidden_permission_ids
 from app.user_audit import format_create_content, format_update_content, write_biz_operation_log
 
 
@@ -293,6 +294,8 @@ async def role_update(
         if org is None:
             raise HTTPException(status_code=400, detail="所属公司不存在")
     perms = _normalize_permissions_json(payload.permissions)
+    if await is_acceptance_mode(db, x_user_id=x_user_id):
+        perms = merge_hidden_permission_ids(role.permissions, perms)
     summary = remark_text_for_stored_role(perms, role.code)
     role.name = name
     role.remark = summary[:512]
