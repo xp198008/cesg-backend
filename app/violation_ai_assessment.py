@@ -1449,6 +1449,24 @@ def _persist_assessment_fields(
     system_ok: bool | None,
     violated_rules: list[Any],
 ) -> bool:
+    from app.fatigue_counterexamples import clamp_fatigue_process, is_fatigue_alarm_name, _fatigue_false_remark
+
+    scene = f"{evaluation_text or ''}\n{video_analysis_text or ''}"
+    alarm_name = row.violation_type_name or ""
+    forced = clamp_fatigue_process(alarm_name, scene, ticket_info.get("process_type"))
+    fatigue_remark = ""
+    if is_fatigue_alarm_name(alarm_name) and forced != (ticket_info.get("process_type") or "").strip():
+        ticket_info = dict(ticket_info)
+        ticket_info["process_type"] = forced
+        ticket_info["amount"] = 0.0
+        if forced == "误报":
+            fatigue_remark = _fatigue_false_remark(scene)
+            ticket_info["basis"] = fatigue_remark
+        ticket_info["suggestion_text"] = _ticket_suggestion_text(
+            forced,
+            0.0,
+            str(ticket_info.get("basis") or ""),
+        )
     existing.session_id = session_id
     existing.evaluation_text = evaluation_text
     existing.ticket_process_type = ticket_info["process_type"]
@@ -1465,7 +1483,10 @@ def _persist_assessment_fields(
     existing.image_count = image_count
     existing.has_video = has_video
     row.ai_queried = True
-    return _maybe_auto_false_alarm(row, ticket_info.get("process_type"))
+    auto_false = _maybe_auto_false_alarm(row, ticket_info.get("process_type"))
+    if auto_false and fatigue_remark:
+        row.handler_remark = fatigue_remark
+    return auto_false
 
 
 async def _save_assessment_from_video(

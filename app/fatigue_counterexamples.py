@@ -17,9 +17,16 @@ logger = logging.getLogger(__name__)
 _FATIGUE_KEYS = ("疲劳", "闭眼", "打哈欠", "打盹", "困倦")
 
 _RULES = """【疲劳驾驶处理规则，按监控员已确认的口径，优先于设备和模型的闭眼结论】
+先判断眼睛有没有真正闭上，再谈秒数。人工看视频时，很多被写成闭眼的人眼睛其实是睁着的。
+眼睛小、眼裂窄、单眼皮、内双、上眼睑本来就低，低头或侧脸时眼缝更窄，都不能写成闭眼。
+眯眼、皱眉、阳光刺眼把眼裂挤小，也不是闭眼。
+只要还能看到瞳孔、虹膜或眼白，眼睛就是睁着的，禁止写「闭眼」「闭合」以及任何闭眼秒数，应写「眼睛未闭合（眼裂较小或眯眼）」。
+只有上下眼睑完全合拢、缝里看不到眼球，才允许写闭眼。拿不准时写「未见完全闭眼」，不要猜成闭眼。
 监控员处理疲劳报警时，备注多数只写「误报」。对照他们改掉的评估和留下送审的记录，实际标准是：
 设备或画面里出现闭眼、眯眼、张嘴，默认还不够，process_type 用「误报」。
 下列情形必须判误报，不得罚款，也不得警告：
+- 眼睛小、眼裂窄、单眼皮，或还能看到瞳孔、虹膜、眼白。模型写成闭眼，人工复核眼睛并没有闭上
+- 只是眯眼、半睁、微睁、眼睑没有完全合拢
 - 阳光、逆光、树影、进出隧道、眼镜或墨镜反光、帽檐，看起来像闭眼
 - 摄像头偏高、偏低、侧装，只拍到半张脸或眉毛
 - 低头看仪表台、中控、导航、路牌，或转头看后视镜、侧窗，人是清醒的。头部低下、视线向下，旧描述常写成「双眼闭合、头部微低」，这是在看仪表，不是打瞌睡。已确认：WZ20261123062152CE2FB6B9（渝DH8513）视频实际是看仪表
@@ -33,6 +40,7 @@ _RULES = """【疲劳驾驶处理规则，按监控员已确认的口径，优�
 - 没有视频，或只有静态图片，看不出闭眼持续了多久，必须误报
 - 时间轴上的「第4秒」只表示第4帧，不是闭眼持续了4秒。持续时长只认「约N秒」「持续N秒」「累计N秒」
 - 写成「约2秒」「持续2秒」「≥2秒」或连续两帧，都还没超过2秒，必须误报
+- 打哈欠、看仪表或向下看、阳光眯眼皱眉、频繁眨眼揉眼，优先级高于模型写的闭眼秒数。即使写成「闭眼约8秒」「持续闭合」，只要同时是这些情形，必须误报
 客户已看过视频、改判误报的例子，模型原文把它们写成了疲劳，以后遇到同类画面按误报写：
 - WZ2026113009031519404E1C（渝B0A006）：模型写成约 8 秒闭眼并深度打哈欠。客户确认只是单个哈欠，精神状态良好
 - WZ20261130133643076D0C57（川E19871D）：模型写成约 5 秒深度打哈欠、闭眼。客户确认只是单个哈欠，精神状态良好
@@ -93,7 +101,9 @@ def fatigue_rejudge_prompt(*, alarm_name: str, plate_no: str, scene_text: str) -
         f"{_RULES}\n\n"
         f"【报警】类型：{alarm_name or '疲劳驾驶报警'}；车牌：{plate_no or '—'}\n\n"
         f"【画面描述】\n{scene}\n\n"
-        "请在「误报」「警告」中二选一。没有写明双眼持续闭合超过 2 秒，就选误报。只是打哈欠必须选误报。\n"
+        "请在「误报」「警告」中二选一。没有写明上下眼睑完全合拢、看不到眼球且超过 2 秒，就选误报。"
+        "眼睛小、眼裂窄、还能看到瞳孔或眼白、眯眼半睁，都不是闭眼，必须选误报。"
+        "打哈欠、看仪表、阳光眯眼、频繁眨眼，即使写了闭眼秒数，也必须选误报。\n"
         "回复末尾附带 JSON：\n"
         '{"process_type":"误报","reason":"一句话原因"}\n'
     )
@@ -164,9 +174,12 @@ def decide_smoking_from_scene(scene_text: str) -> str:
     return ""
 
 
+_EYE_SHUT_WORDS = ("闭眼", "闭合", "紧闭", "合拢", "完全闭上")
+
+
 def _near_eye_closure(text: str, start: int, end: int) -> bool:
     window = text[max(0, start - 48):min(len(text), end + 36)]
-    return any(word in window for word in ("闭眼", "闭合", "紧闭"))
+    return any(word in window for word in _EYE_SHUT_WORDS)
 
 
 def _clock_delta(start_hms: str, end_hms: str) -> int:
@@ -185,9 +198,10 @@ def _eyes_closed_over_two_seconds(scene_text: str) -> bool:
     import re
 
     text = scene_text or ""
-    if re.search(r"(闭眼|闭合|紧闭).{0,24}(超过|大于)\s*2\s*秒", text):
+    shut = "闭眼|闭合|紧闭|合拢|完全闭上"
+    if re.search(rf"({shut}).{{0,24}}(超过|大于)\s*2\s*秒", text):
         return True
-    if re.search(r"(超过|大于)\s*2\s*秒.{0,12}(闭眼|闭合|紧闭)", text):
+    if re.search(rf"(超过|大于)\s*2\s*秒.{{0,12}}({shut})", text):
         return True
     for matched in re.finditer(r"(?:约|持续|累计|达到|超过|大于|连续)\s*(\d+)\s*秒", text):
         seconds = int(matched.group(1))
@@ -204,7 +218,7 @@ def _eyes_closed_over_two_seconds(scene_text: str) -> bool:
         if _clock_delta(matched.group(1), matched.group(2)) <= 2:
             continue
         clause = text[max(0, matched.start() - 12):min(len(text), matched.end() + 36)]
-        if not any(word in clause for word in ("闭眼", "闭合", "紧闭")):
+        if not any(word in clause for word in _EYE_SHUT_WORDS):
             continue
         if "次" in clause:
             continue
@@ -212,11 +226,60 @@ def _eyes_closed_over_two_seconds(scene_text: str) -> bool:
     return False
 
 
+# 这些词一旦出现，就不再采信模型写的闭眼秒数。客户已确认它们都是误报。
+_FATIGUE_FALSE_CUES = (
+    "哈欠",
+    "看仪表", "仪表台", "仪表盘", "看中控", "看导航", "看路牌",
+    "向下看", "视线下", "低头看",
+    "皱眉", "刺眼", "阳光刺眼", "逆光", "树影", "墨镜", "帽檐",
+    "揉眼", "频繁眨眼", "眨眼频率", "多次眨眼",
+    "未见闭眼", "保持睁开", "双眼睁开", "眼睛未闭", "未见完全闭眼",
+    "眼睛小", "眼睛较小", "眼睛偏小", "小眼睛", "眼裂小", "眼裂窄", "眼裂较窄", "眼裂细",
+    "单眼皮", "微睁", "半睁", "半闭", "未完全闭", "没有完全闭", "未合拢", "没有合拢",
+    "眯眼", "眯成", "眯缝", "眼缝",
+    "能看到瞳", "可见瞳孔", "瞳孔可见", "看得到瞳", "能看见眼白", "眼白可见", "虹膜可见",
+    "疑似闭眼", "像是闭眼", "似乎闭眼", "好像闭眼",
+    "没有视频", "无视频", "只有图片", "静态图片", "仅图片",
+)
+
+
+def scene_has_fatigue_false_cue(scene_text: str) -> bool:
+    """命中误报词才算。前面写了「未见/没有/不是」的，不算。"""
+    text = scene_text or ""
+    negatives = ("未见", "没有", "不是", "并非", "无")
+    for word in _FATIGUE_FALSE_CUES:
+        start = 0
+        while True:
+            index = text.find(word, start)
+            if index < 0:
+                break
+            prefix = text[max(0, index - 4):index]
+            if not any(item in prefix for item in negatives):
+                return True
+            start = index + len(word)
+    return False
+
+
 def decide_fatigue_from_scene(scene_text: str) -> str:
-    """闭眼超过 2 秒才保留。只是打哈欠、向下看、约 2 秒及更短，都是误报。"""
-    if _eyes_closed_over_two_seconds(scene_text or ""):
+    """只有干净的持续闭眼超过 2 秒才保留。哈欠、看仪表、眯眼眨眼即使写了秒数也是误报。"""
+    text = scene_text or ""
+    if scene_has_fatigue_false_cue(text):
+        return "误报"
+    if _eyes_closed_over_two_seconds(text):
         return "警告"
     return "误报"
+
+
+def clamp_fatigue_process(alarm_name: str | None, scene_text: str, process_type: str | None) -> str:
+    """疲劳报警以画面规则为准，模型写成警告也不能把误报留在待处理。"""
+    if not is_fatigue_alarm_name(alarm_name):
+        return (process_type or "").strip()
+    if decide_fatigue_from_scene(scene_text) == "误报":
+        return "误报"
+    current = (process_type or "").strip()
+    if current == "误报":
+        return "误报"
+    return "警告"
 
 
 def _fatigue_false_remark(scene: str) -> str:
@@ -225,6 +288,8 @@ def _fatigue_false_remark(scene: str) -> str:
         return "客户口径：眼睛向下看或看仪表，闭眼未超过2秒，不按疲劳。"
     if any(word in text for word in ("皱眉", "刺眼", "阳光", "逆光")):
         return "客户口径：阳光皱眉，不是闭眼超过2秒，不按疲劳。"
+    if any(word in text for word in ("眼睛小", "眼裂", "单眼皮", "微睁", "半睁", "瞳孔", "眼白", "虹膜", "眯眼", "未完全")):
+        return "客户口径：眼睛小、眼裂窄或仍能看到眼球，不是完全闭眼，不按疲劳。"
     if any(word in text for word in ("揉眼", "频繁眨眼", "眨眼频率", "多次眨眼")):
         return "客户口径：眨眼或揉眼，闭眼未超过2秒，不按疲劳。"
     if "哈欠" in text:
@@ -302,6 +367,8 @@ async def rejudge_pending_fatigue(*, concurrency: int = 3) -> dict[str, int]:
                     scene = ""
                     if assessment is not None:
                         scene = (assessment.evaluation_text or assessment.video_analysis_text or "").strip()
+                    if not scene:
+                        return
                     decision = decide_fatigue_from_scene(scene)
                     note = f"【疲劳规则复核】{decision}"
                     if assessment is not None:

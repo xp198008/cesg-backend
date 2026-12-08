@@ -522,6 +522,14 @@ class ViolationAiAssessmentScheduler:
             self._running = False
             self._write_heartbeat(running=False)
             return
+        # 历史：疲劳待处理按闭眼规则再收一遍，哈欠/看仪表/眯眼不再留在待处理
+        try:
+            from app.fatigue_counterexamples import rejudge_pending_fatigue
+
+            fatigue_stats = await rejudge_pending_fatigue()
+            logger.info("启动复核：疲劳待处理 %s", fatigue_stats)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("启动复核疲劳待处理失败: %s", exc)
         # 历史：评估已建议误报但 status 仍为待处理 → 一次性回填
         try:
             async with AsyncSessionLocal() as db:
