@@ -1,8 +1,8 @@
-"""OBD 超速：有抓拍图后，用触发时的 OBD 速度核对限速。
+"""OBD 超速：前方连拍后再读一次 OBD，仍然超速才保留报警。
 
-图片上终端自带的速度不采用。证据落盘时已改成同一条 OBD 速度。
-没有抓拍图、或 OBD 速度没有超过生效限速，删除这条记录。
-车速超过限速后，再看车外画面前方是不是路面；不是路面则记为误报，不推 1303。
+图片上终端自带的速度不采用。确认超速后，照片改写成这次复测的 OBD 速度。
+没有抓拍图、读不到车速、或已经不超速，删除这条记录，不记超速。
+车速仍然超限后，再看车外画面前方是不是路面；不是路面则记为误报，不推 1303。
 """
 from __future__ import annotations
 
@@ -27,6 +27,13 @@ logger = logging.getLogger(__name__)
 PHOTO_SPEED_GATE_PENDING = "pending"
 PHOTO_SPEED_GATE_AWAIT_ROAD = "await_road"
 _EVIDENCE_ROOT = Path(__file__).resolve().parent.parent / "data" / "overspeed_evidence"
+
+
+class _FreshSpeedUnset:
+    pass
+
+
+_FRESH_UNSET = _FreshSpeedUnset()
 _locks: dict[int, asyncio.Lock] = {}
 
 
@@ -87,14 +94,21 @@ async def settle_obd_photo_speed(
     image: bytes | None,
     *,
     reason: str = "",
+    fresh_speed: Any = _FRESH_UNSET,
 ) -> str:
-    """核验一条 OBD 超速。返回 confirmed / dropped / ignored。"""
+    """核验一条 OBD 超速。传入 fresh_speed 时用拍完后的车速，不再用触发时的车速。"""
     async with _lock_for(int(violation_id)):
-        return await _settle_locked(int(violation_id), image, reason=reason)
+        return await _settle_locked(int(violation_id), image, reason=reason, fresh_speed=fresh_speed)
 
 
-async def _settle_locked(violation_id: int, image: bytes | None, *, reason: str) -> str:
-    from app.obd_speed_monitor import speed_exceeds_posted_limit
+async def _settle_locked(
+    violation_id: int,
+    image: bytes | None,
+    *,
+    reason: str,
+    fresh_speed: Any = _FRESH_UNSET,
+) -> str:
+    from app.obd_speed_monitor import _speed_still_over_limit, speed_exceeds_posted_limit
 
     async with AsyncSessionLocal() as db:
         row = await db.get(VehicleViolation, violation_id)
@@ -111,21 +125,32 @@ async def _settle_locked(violation_id: int, image: bytes | None, *, reason: str)
         note = (reason or "").strip()
         if image is None or len(image) < 32:
             image = _first_saved_jpeg(violation_id)
-        obd_speed = _as_float(preview.get("obd_speed_kmh_device"))
-        if obd_speed is None:
-            obd_speed = _as_float(preview.get("obd_speed_kmh"))
+        used_fresh = fresh_speed is not _FRESH_UNSET
+        if used_fresh:
+            obd_speed = _as_float(fresh_speed)
+        else:
+            obd_speed = _as_float(preview.get("obd_speed_kmh_device"))
+            if obd_speed is None:
+                obd_speed = _as_float(preview.get("obd_speed_kmh"))
         if image is None or len(image) < 32:
             note = note or "没有抓拍图片"
-        over = (
-            image is not None
-            and len(image) >= 32
-            and obd_speed is not None
-            and obd_speed >= 0
-            and limit is not None
-            and limit > 0
-            and speed_exceeds_posted_limit(obd_speed, limit)
-        )
+        elif used_fresh and obd_speed is None:
+            note = note or "拍完后读不到OBD车速"
+        has_image = image is not None and len(image) >= 32
+        if used_fresh:
+            over = bool(has_image and limit is not None and limit > 0 and _speed_still_over_limit(obd_speed, limit))
+        else:
+            over = bool(
+                has_image
+                and obd_speed is not None
+                and obd_speed >= 0
+                and limit is not None
+                and limit > 0
+                and speed_exceeds_posted_limit(obd_speed, limit)
+            )
         if not over:
+            if used_fresh and obd_speed is not None and not note:
+                note = "拍完后已不超速"
             logger.info(
                 "OBD 超速未用 OBD 速度确认，丢弃报警 plate=%s id=%s obd=%s limit=%s note=%s",
                 row.plate_no,
@@ -137,6 +162,29 @@ async def _settle_locked(violation_id: int, image: bytes | None, *, reason: str)
             await _drop_violation(db, row, violation_id)
             return "dropped"
 
+        if used_fresh:
+            if preview.get("trigger_speed_kmh") is None:
+                trigger = _as_float(preview.get("obd_speed_kmh_device"))
+                if trigger is None:
+                    trigger = _as_float(preview.get("obd_speed_kmh"))
+                if trigger is not None:
+                    preview["trigger_speed_kmh"] = trigger
+            if not preview.get("overspeed_started_at") and row.violation_time is not None:
+                preview["overspeed_started_at"] = row.violation_time.strftime("%Y-%m-%d %H:%M:%S")
+            preview["obd_speed_kmh"] = obd_speed
+            preview["obd_speed_kmh_device"] = obd_speed
+            preview["start_speed_kmh"] = obd_speed
+            preview["end_speed_kmh"] = obd_speed
+            preview["peak_speed_kmh"] = obd_speed
+            preview["speed_rechecked_after_photo"] = True
+            row.violation_time = china_now_naive()
+            pending = preview.get("pending_1303")
+            if isinstance(pending, dict):
+                pending["gpstime"] = row.violation_time.strftime("%Y%m%d%H%M%S")
+                pending["end_gpstime"] = pending["gpstime"]
+                pending["speed"] = round(float(obd_speed), 2)
+                pending["end_speed"] = round(float(obd_speed), 2)
+                preview["pending_1303"] = pending
         preview["photo_speed_kmh"] = obd_speed
         preview["photo_speed_gate"] = PHOTO_SPEED_GATE_AWAIT_ROAD
         preview["photo_speed_source"] = "obd"

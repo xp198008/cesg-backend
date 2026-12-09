@@ -205,7 +205,7 @@ def obd_speed_disagrees_with_track(
 ) -> tuple[bool, float | None, float | None]:
     """OBD 报得很快，但起止定位几乎没动。返回 (不符, 位移米, 按位移推算的时速)。
 
-    时长不够或坐标缺失时不判断。照片是超速结束后才抓的，不能用「图里车停着」推翻当时的车速。
+    时长不够或坐标缺失时不判断。超速是否成立改由抓拍后的 OBD 复测决定。
     """
     if speed < 40 or duration_sec < 30:
         return False, None, None
@@ -1418,7 +1418,7 @@ async def run_obd_speed_check_once() -> ObdSyncResult:
         positions = await _fetch_positions(list(vehicle_by_device.keys()))
         rule_index = await _load_rule_index(db)
         await _ensure_obd_alarm_type(db)
-        # 本轮仍超速 → 只刷新会话；本地违章与 1303 在会话结束/拆段时 1:1 落库
+        # 本轮仍超速 → 刷新会话。确认超速后立刻抓前方照片，复测仍超速才保留报警。
 
         for reading in readings:
             vehicle = vehicle_by_device.get(reading.device_no)
@@ -1668,14 +1668,23 @@ async def _apply_debounce_hold(result: ObdSyncResult, ticks: dict[int, Overspeed
 
 
 async def _persist_session_pair(session: OverspeedSession, *, reason: str) -> dict[str, bool]:
-    """会话落库：本地 OBD超速；1303 等第一张图车速核验后再推。
+    """会话落库：先记一条核验中的 OBD超速，列表不展示。
 
     遵守基础报警类型：停用/缺失/最小间隔内 → 本地与 1303 都不写。
-    正常超速先记为核验中，列表不展示。只有图片车速超过限速才改当前车速并推 1303。
-    未超限或识别不到车速则删掉。异常时速误报仍立即通知，不推 1303。
+    正常超速只拍前方摄像头连续 4 张，拍完再读一次 OBD。
+    仍然超速才保留，并把车速改成这次复测值，再做路面核验后推 1303。
+    拍完已经不超速、没有图片或读不到车速，就删除，不记超速。
+    异常时速误报仍立即通知，不推 1303。
     """
     out = {"local": False, "alarm_1303": False}
     ext_id = session.external_alarm_id()
+    if getattr(session, "photo_evidence", False) and reason != "photo_open":
+        logger.info(
+            "超速已改由前方抓拍复测，会话结束不再补记 plate=%s reason=%s",
+            session.plate_no or "-",
+            reason,
+        )
+        return out
     defer_1303 = False
     async with AsyncSessionLocal() as db:
         # 与改会话前一致：同车同类型必须满足报警类型最小间隔（如 15 分钟）
@@ -1751,7 +1760,7 @@ async def _persist_session_pair(session: OverspeedSession, *, reason: str) -> di
                 },
             }
             if not auto_false:
-                # 等第一张图识别车速后再通知、再推 1303；列表在核验完成前不展示
+                # 前方连拍并复测 OBD 后再通知、再推 1303；列表在核验完成前不展示
                 preview_payload["photo_speed_gate"] = "pending"
                 preview_payload["pending_1303"] = build_session_alarm_payload(session)
                 defer_1303 = True
@@ -1806,6 +1815,7 @@ async def _persist_session_pair(session: OverspeedSession, *, reason: str) -> di
                     terminal_id=(session.device_id or "")[:32],
                     plate_no=(session.plate_no or "")[:16],
                     external_alarm_id=ext_id,
+                    front_burst=True,
                 )
         else:
             existing = await db.scalar(
@@ -2082,11 +2092,18 @@ async def _apply_session_pair_flush(
     """会话结束/拆段：本地违章与 1303 成对落库；超速未结束则每 30 秒播报已超速。"""
     result.overspeed_active = len(overspeed_ticks)
     try:
-        session_stats, flushes, _just_opened = advance_overspeed_sessions(overspeed_ticks)
+        session_stats, flushes, just_opened = advance_overspeed_sessions(overspeed_ticks)
         result.session_opened = int(session_stats.get("opened") or 0)
         result.session_updated = int(session_stats.get("updated") or 0)
         result.session_closed = int(session_stats.get("closed") or 0)
         result.session_split = int(session_stats.get("split") or 0)
+        for session in just_opened:
+            if _session_has_abnormal_speed(session):
+                continue
+            session.photo_evidence = True
+            pair = await _persist_session_pair(session, reason="photo_open")
+            if pair.get("local"):
+                result.violations_inserted += 1
         for active in list_open_overspeed_sessions():
             if active.duration_sec() < get_overspeed_debounce_seconds():
                 continue

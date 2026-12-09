@@ -1,6 +1,8 @@
-"""系统生成的报警落库后按车辆摄像头通道抓拍，图片另存证据目录。
+"""系统生成的报警落库后抓拍，图片另存证据目录。
 
-目前用于 OBD 超速、禁入、禁出。一次报警最多拍 4 路；通道不够就按实际路数拍。
+OBD 超速以照片为准：只拍前方摄像头，连续 4 张，拍完再读一次 OBD。
+仍然超速才保留报警；已经不超速就删掉，不记超速。
+禁入、禁出仍按车辆通道各拍一张，最多 4 路。
 对应关系写入 overspeed_evidence。设备上报的报警不走这里。
 """
 from __future__ import annotations
@@ -20,13 +22,19 @@ from app.config import settings
 from app.database import AsyncSessionLocal
 from app.jt808_openapi_client import Jt808OpenApiError, jt808_openapi_client
 from app.models import OverspeedEvidence, VehicleViolation
-from app.obd_photo_speed_gate import finalize_overspeed_road, settle_obd_photo_speed
+from app.obd_photo_speed_gate import (
+    PHOTO_SPEED_GATE_AWAIT_ROAD,
+    finalize_overspeed_road,
+    settle_obd_photo_speed,
+)
 from app.timeutil import china_now_naive
 
 logger = logging.getLogger(__name__)
 
 _SNAPSHOT_SOURCES = frozenset({"obd_speed", "fence_access"})
 _MAX_CHANNELS = 4
+_FRONT_SHOTS = 4
+_FRONT_NAME_KEYS = ("前向", "前方", "前置", "前视", "车头", "正面")
 _WAIT_PER_CHANNEL_SEC = 12
 _RECENT_SEC = 180
 # 4 路各等 12 秒再加排队；超过这个时间还 pending/sent，按抓拍中断处理
@@ -43,8 +51,9 @@ def schedule_overspeed_evidence(
     terminal_id: str,
     plate_no: str,
     external_alarm_id: str | None,
+    front_burst: bool = False,
 ) -> None:
-    """后台抓拍，不挡住超速主循环。"""
+    """后台抓拍，不挡住超速主循环。front_burst 只给 OBD 超速：前方连拍 4 张。"""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -56,6 +65,7 @@ def schedule_overspeed_evidence(
             terminal_id=(terminal_id or "").strip(),
             plate_no=(plate_no or "").strip(),
             external_alarm_id=(external_alarm_id or "").strip() or None,
+            front_burst=bool(front_burst),
         ),
         name=f"overspeed-photo-{int(violation_id)}",
     )
@@ -138,6 +148,9 @@ async def list_speed_evidence(db: AsyncSession, row: VehicleViolation) -> dict:
         message = "部分通道抓拍未完成"
     elif not images and not message:
         message = "终端未回传图片"
+    front_images = [img for img in images if int(img["channel"]) >= 1000]
+    if front_images:
+        images = front_images
     return {
         "ok": True,
         "capturing": capturing,
@@ -185,6 +198,7 @@ async def resume_pending_overspeed_evidence(limit: int = 20) -> int:
             terminal_id=row.terminal_id or "",
             plate_no=row.plate_no or "",
             external_alarm_id=row.external_alarm_id,
+            front_burst=(row.source or "").strip() == "obd_speed",
         )
         n += 1
     if n:
@@ -206,22 +220,33 @@ async def _capture(
     terminal_id: str,
     plate_no: str,
     external_alarm_id: str | None,
+    front_burst: bool = False,
 ) -> None:
     if not terminal_id:
         await _ensure_rows(violation_id, terminal_id, plate_no, external_alarm_id, [], error="缺少终端号")
         await _settle_first_photo(violation_id, None)
         return
-    prepared = await asyncio.to_thread(_prepare_channels, terminal_id)
+    prepared = await asyncio.to_thread(
+        _prepare_channels,
+        terminal_id,
+        16 if front_burst else _MAX_CHANNELS,
+    )
     channels = prepared.get("channels") or []
+    if front_burst:
+        front = _pick_front_channel(channels)
+        store_channels = _front_shot_specs(front) if front else []
+    else:
+        front = None
+        store_channels = channels
     await _ensure_rows(
         violation_id,
         terminal_id,
         plate_no,
         external_alarm_id,
-        channels,
-        error="" if channels else (prepared.get("error") or "该车未配置摄像头"),
+        store_channels,
+        error="" if store_channels else (prepared.get("error") or "该车未配置摄像头"),
     )
-    if not channels:
+    if not store_channels:
         logger.info("超速抓拍跳过 plate=%s：%s", plate_no, prepared.get("error") or "无摄像头")
         await _settle_first_photo(violation_id, None)
         return
@@ -232,14 +257,135 @@ async def _capture(
 
     await _touch_open(violation_id)
     try:
-        await _capture_channels(
-            violation_id=violation_id,
-            prepared=prepared,
-            channels=channels,
-            plate_no=plate_no,
-        )
+        if front_burst and front is not None:
+            await _close_other_channels(violation_id, {int(ch["channel"]) for ch in store_channels})
+            await _capture_front_burst(
+                violation_id=violation_id,
+                terminal_id=terminal_id,
+                prepared=prepared,
+                front=front,
+                shots=store_channels,
+                plate_no=plate_no,
+            )
+        else:
+            await _capture_channels(
+                violation_id=violation_id,
+                prepared=prepared,
+                channels=channels,
+                plate_no=plate_no,
+            )
     finally:
         await finalize_overspeed_road(violation_id)
+
+
+def _is_front_name(name: str) -> bool:
+    text = (name or "").strip()
+    if not text:
+        return False
+    folded = text.lower()
+    if folded.startswith("ch-") and folded[3:].isdigit():
+        return False
+    if folded.startswith("ch") and folded[2:].isdigit():
+        return False
+    if any(key in text for key in _FRONT_NAME_KEYS):
+        return True
+    return "前" in text and "后" not in text
+
+
+def _pick_front_channel(channels: list[dict]) -> dict | None:
+    if not channels:
+        return None
+    named = [ch for ch in channels if _is_front_name(str(ch.get("name") or ""))]
+    pool = named or list(channels)
+    return sorted(pool, key=lambda ch: int(ch["channel"]))[0]
+
+
+def _front_shot_specs(front: dict) -> list[dict]:
+    hardware = int(front["channel"])
+    baseline = int(front["baseline"])
+    return [
+        {
+            "channel": 1000 + index,
+            "hardware": hardware,
+            "name": f"前方{index}",
+            "baseline": baseline,
+        }
+        for index in range(1, _FRONT_SHOTS + 1)
+    ]
+
+
+async def _capture_front_burst(
+    *,
+    violation_id: int,
+    terminal_id: str,
+    prepared: dict,
+    front: dict,
+    shots: list[dict],
+    plate_no: str,
+) -> None:
+    """只拍前方摄像头，连续 4 张，拍完再读一次 OBD。不超速就丢掉这条报警。"""
+    from app.obd_speed_monitor import _latest_speed_kmh
+
+    car_id = str(prepared["car_id"])
+    hardware = int(front["channel"])
+    baseline = int(front["baseline"])
+    saved = 0
+    offline = False
+    for spec in shots:
+        slot = int(spec["channel"])
+        if offline:
+            await _mark_channel(violation_id, slot, "failed", error="终端不在线")
+            continue
+        try:
+            data = await jt808_openapi_client.take_photo(device_id=car_id, channel=hardware)
+        except Jt808OpenApiError as exc:
+            await _mark_channel(violation_id, slot, "failed", error=str(exc)[:200])
+            continue
+        payload = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(payload, dict) or not payload.get("tid"):
+            offline = True
+            await _mark_channel(violation_id, slot, "failed", error="终端不在线")
+            await _mark_open(violation_id, "failed", "终端不在线")
+            logger.info("超速前方抓拍终端不在线 plate=%s", plate_no)
+            continue
+        await _mark_channel(violation_id, slot, "sent")
+        photo_id = await _wait_channel(
+            violation_id=violation_id,
+            car_id=car_id,
+            tid=str(prepared.get("tid") or ""),
+            channel=hardware,
+            baseline=baseline,
+            save_as=slot,
+            stamp=False,
+        )
+        if photo_id:
+            baseline = int(photo_id)
+            saved += 1
+            logger.info("超速前方抓拍已保存 plate=%s shot=%s photo=%s", plate_no, slot, photo_id)
+        else:
+            await _mark_channel(violation_id, slot, "failed", error="未回传图片")
+        await asyncio.sleep(0.4)
+
+    image = await asyncio.to_thread(_read_saved_jpeg, violation_id, 1001) if saved else None
+    if image is None and saved:
+        image = await asyncio.to_thread(_first_saved_file, violation_id)
+    fresh = None
+    if image is not None:
+        try:
+            fresh = await _latest_speed_kmh(terminal_id)
+        except Exception:
+            logger.exception("前方抓拍后读取 OBD 失败 plate=%s", plate_no)
+            fresh = None
+    if saved < _FRONT_SHOTS:
+        logger.info("超速前方抓拍未满 %s 张 plate=%s saved=%s", _FRONT_SHOTS, plate_no, saved)
+    result = await settle_obd_photo_speed(
+        violation_id,
+        image,
+        fresh_speed=fresh,
+        reason="前方连拍后复测OBD" if image is not None else "前方连拍没有图片",
+    )
+    if result == PHOTO_SPEED_GATE_AWAIT_ROAD:
+        await _restamp_saved_photos(violation_id)
 
 
 async def _capture_channels(
@@ -303,7 +449,7 @@ def _connect():
     )
 
 
-def _prepare_channels(terminal_id: str) -> dict:
+def _prepare_channels(terminal_id: str, limit: int = _MAX_CHANNELS) -> dict:
     conn = _connect()
     try:
         cur = conn.cursor()
@@ -322,7 +468,7 @@ def _prepare_channels(terminal_id: str) -> dict:
         cur.execute(
             "SELECT tdh, IFNULL(name,'') FROM tgps_car_tdh WHERE car_id=%s "
             "ORDER BY CAST(tdh AS UNSIGNED) ASC LIMIT %s",
-            (car_id, _MAX_CHANNELS),
+            (car_id, max(1, int(limit))),
         )
         channels = []
         for tdh, name in cur.fetchall():
@@ -853,27 +999,84 @@ def _read_photo_bytes(download_path: str) -> bytes | None:
     return None
 
 
-async def _wait_channel(*, violation_id: int, car_id: str, tid: str, channel: int, baseline: int) -> bool:
+async def _wait_channel(
+    *,
+    violation_id: int,
+    car_id: str,
+    tid: str,
+    channel: int,
+    baseline: int,
+    save_as: int | None = None,
+    stamp: bool = True,
+) -> int | None:
+    slot = int(save_as if save_as is not None else channel)
     deadline = time.monotonic() + _WAIT_PER_CHANNEL_SEC
     while time.monotonic() < deadline:
         found = await asyncio.to_thread(_pull_photo, car_id, tid, channel, baseline)
         if found:
             photo_id, download_path = found
-            rel = f"{int(violation_id)}/ch{int(channel)}.jpg"
+            rel = f"{int(violation_id)}/ch{slot}.jpg"
             dest = _EVIDENCE_ROOT / rel
             ok = await asyncio.to_thread(_save_jpeg, download_path, dest)
             if ok:
-                await _stamp_saved_photo(violation_id, dest)
+                if stamp:
+                    await _stamp_saved_photo(violation_id, dest)
                 await _mark_channel(
                     violation_id,
-                    channel,
+                    slot,
                     "saved",
                     file_rel=rel,
                     photo_id=photo_id,
                 )
-                return True
+                return int(photo_id)
         await asyncio.sleep(1.0)
-    return False
+    return None
+
+
+def _first_saved_file(violation_id: int) -> bytes | None:
+    folder = _EVIDENCE_ROOT / str(int(violation_id))
+    if not folder.is_dir():
+        return None
+    for path in sorted(folder.glob("ch*.jpg")):
+        raw = _read_saved_jpeg(violation_id, _channel_from_name(path.name))
+        if raw:
+            return raw
+    return None
+
+
+def _channel_from_name(name: str) -> int:
+    stem = Path(name).stem
+    digits = stem[2:] if stem.lower().startswith("ch") else stem
+    try:
+        return int(digits)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _restamp_saved_photos(violation_id: int) -> None:
+    folder = _EVIDENCE_ROOT / str(int(violation_id))
+    if not folder.is_dir():
+        return
+    for path in sorted(folder.glob("ch*.jpg")):
+        await _stamp_saved_photo(violation_id, path)
+
+
+async def _close_other_channels(violation_id: int, keep: set[int]) -> None:
+    async with AsyncSessionLocal() as db:
+        rows = (
+            await db.execute(
+                select(OverspeedEvidence).where(OverspeedEvidence.violation_id == int(violation_id))
+            )
+        ).scalars().all()
+        changed = False
+        for row in rows:
+            if int(row.channel or 0) in keep or row.status not in ("pending", "sent"):
+                continue
+            row.status = "failed"
+            row.error = "改拍前方摄像头"
+            changed = True
+        if changed:
+            await db.commit()
 
 
 async def _ensure_rows(
@@ -886,28 +1089,40 @@ async def _ensure_rows(
     error: str,
 ) -> None:
     async with AsyncSessionLocal() as db:
-        existing = (
-            await db.execute(
-                select(OverspeedEvidence.channel).where(OverspeedEvidence.violation_id == int(violation_id))
-            )
-        ).scalars().all()
-        if existing:
-            return
-        specs = channels or [{"channel": 0, "name": ""}]
+        existing = {
+            int(channel)
+            for channel in (
+                await db.execute(
+                    select(OverspeedEvidence.channel).where(OverspeedEvidence.violation_id == int(violation_id))
+                )
+            ).scalars().all()
+        }
+        specs = list(channels)
+        if not specs:
+            if existing:
+                return
+            specs = [{"channel": 0, "name": ""}]
+        added = False
         for ch in specs:
+            channel = int(ch["channel"])
+            if channel in existing:
+                continue
             db.add(
                 OverspeedEvidence(
                     violation_id=int(violation_id),
                     external_alarm_id=external_alarm_id,
                     terminal_id=(terminal_id or "")[:32],
                     plate_no=(plate_no or "")[:16],
-                    channel=int(ch["channel"]),
+                    channel=channel,
                     channel_name=(ch.get("name") or "")[:64],
-                    status="pending" if int(ch["channel"]) > 0 else "no_camera",
-                    error=None if int(ch["channel"]) > 0 else (error or "该车未配置摄像头")[:255],
+                    status="pending" if channel > 0 else "no_camera",
+                    error=None if channel > 0 else (error or "该车未配置摄像头")[:255],
                 )
             )
-        await db.commit()
+            existing.add(channel)
+            added = True
+        if added:
+            await db.commit()
 
 
 async def _mark_channel(

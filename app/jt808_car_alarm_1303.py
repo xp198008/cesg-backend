@@ -104,6 +104,8 @@ class OverspeedSession:
     category_id: int | None = None
     instant_notify_enabled: bool = False
     broadcast_content: str | None = None
+    # 超速一确认就抓前方照片并复测，这条会话结束时不再补记一条
+    photo_evidence: bool = False
 
     def touch(self, tick: OverspeedTick) -> None:
         self.device_id = tick.device_id or self.device_id
@@ -368,10 +370,12 @@ def advance_overspeed_sessions(
             if session.duration_sec() >= max_sec:
                 old = session
                 del _sessions[vehicle_id]
-                _sessions[vehicle_id] = _new_session(tick)
+                opened = _new_session(tick)
+                _sessions[vehicle_id] = opened
                 stats["split"] += 1
                 stats["opened"] += 1
                 to_flush.append((old, "max_duration"))
+                just_opened.append(opened)
 
     with _lock:
         ended_ids = [vid for vid in list(_sessions.keys()) if vid not in active_ticks]
