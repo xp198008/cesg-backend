@@ -1293,7 +1293,8 @@ async def query_obd_mileage_daily(
                         )
                     )
                 ).scalar()
-                stale = latest is None or (china_now_naive() - latest).total_seconds() > 600
+                # 看板约每 2 分钟来取今日里程。超过 2 分钟就用实时 OBD 重算，避免数字停住。
+                stale = latest is None or (china_now_naive() - latest).total_seconds() > 120
                 if stale:
                     await backfill_obd_mileage_range(db, yday, today)
         except Exception as exc:  # noqa: BLE001
